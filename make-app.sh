@@ -13,6 +13,7 @@ version=$(sed -n 's/^ *version: "\(.*\)"$/\1/p' app/package.blood)
 [ -n "$version" ] || { echo "No version in app/package.blood" >&2; exit 1; }
 mkdir -p "$app/MacOS" "$app/Resources"
 cp Bunkai.icns fonts/* "$app/Resources/"
+blood pkg fetch
 blood build bunkai.main -o "$app/MacOS/Bunkai"
 cat > "$app/Info.plist" <<P
 <?xml version="1.0" encoding="UTF-8"?>
