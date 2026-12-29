@@ -1,0 +1,22 @@
+#!/usr/bin/python3
+# Stands in for GitHub's own program in the demo app: it only answers from the sample files.
+import os, sys
+
+work = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+answers = work + '/github/'
+asked = ' '.join(sys.argv[1:])
+name = None
+if 'name=bunkai' in asked and 'graphql' in asked:
+    kind = 'pulls' if 'pullRequest' in asked else 'issues'
+    number = [a[2:] for a in sys.argv if a.startswith('n=')]
+    name = f'{kind}-{number[0]}' if number else kind
+elif 'mjanssen/bunkai/pulls/62/' in asked:
+    name = 'files' if '/files' in asked else 'commits'
+elif 'mjanssen/bunkai/labels' in asked or 'mjanssen/bunkai/assignees' in asked:
+    name = 'labels' if '/labels' in asked else 'people'
+if not name or not os.path.exists(answers + name):
+    # make.sh stops on this: the window shows it as an error.
+    with open(work + '/unanswered', 'a') as f:
+        f.write(asked + '\n')
+    sys.exit('not in the sample data')
+print(open(answers + name).read())
