@@ -1,0 +1,547 @@
+/// What the window shows and what each key does. No I/O: a key answers with a `Do` for `main` to run.
+namespace bunkai
+
+pub enum Mode {
+    Normal
+    Filter
+    NewBranch
+    /// A job waiting for `y`.
+    Confirm { question: str, job: Vec<str> }
+    /// Choosing labels, or people when `people` is set, for the current issue.
+    Choose { people: bool }
+    /// Typing what to search in the code.
+    Search
+    /// Finding a project by name in the sidebar.
+    Projects
+    Settings
+}
+
+pub enum Do { Nothing, Job(Vec<str>), Open(str), Browse(str), Visit(str), Copy(str), Hide, Quit, AskPr(PrAsk), Settings, Save(str, Vec<str>), Pick(str) }
+
+/// What the pull request dialog says, and the `pr` job that its title and description complete.
+/// `kind` is `note` for a comment that can wait for the review, `review` for that, and `own` for one
+/// of your own pull request; `text` is there already.
+pub struct PrAsk { pub job: Vec<str>, pub title: str, pub head: str, pub info: str, pub kind: str = "", pub text: str = "" }
+
+@derive(std.Eq)
+pub enum Msg {
+    Key { ch: u32 }
+    Half { down: bool }
+    /// The selected project on GitHub: its front page, or its pull requests.
+    Web { pulls: bool }
+    Tab { at: u64 }
+    /// Opens issue `n`.
+    Read { n: u64 }
+    Link { url: str }
+    Wheel { dy: f32 }
+    /// Opens the project finder.
+    Find
+    Settings
+    /// Chooses line `at` of the settings.
+    Setting { at: u64 }
+    /// Stops looking for projects in folder `at`.
+    DropRoot { at: u64 }
+    /// The next or previous sidebar view.
+    View { down: bool }
+    /// Moves the choice in a picker.
+    Next { down: bool }
+    Toggle { name: str }
+    /// Shows file `at` of the open changes.
+    File { at: u64 }
+    WheelFiles { dy: f32 }
+    /// Shows one commit of the open pull request, 0 for all of them.
+    Commit { at: u64 }
+    WheelCommits { dy: f32 }
+    /// The mouse on the code: pressed, with ⌘ to go to a definition, or moved while pressed.
+    Point { x: f32, y: f32, go: bool, drag: bool }
+    Release
+    /// Closes the changes that show.
+    Leave
+    /// Goes back to before a jump.
+    Back
+    Ahead
+    Hit { at: u64 }
+    WheelHits { dy: f32 }
+    /// Opens comment `at` of the review.
+    Draft { at: u64 }
+    /// Opens the pull request that was just made.
+    Made
+    /// Opens or closes a resolved discussion.
+    Unfold { topic: u64 }
+    Enter
+    Escape
+    Pick { path: str }
+    /// A sidebar project: also clears the filter, which may hide it.
+    Project { path: str }
+    /// A click on something that has a key; unlike the key itself it never answers a question.
+    Act { ch: u32 }
+    Input { text: str }
+    Native
+    Refresh
+    Close
+    Resized { info: ui.WindowInfo }
+}
+
+/// Sidebar views: label, the filter each one stands for, SF Symbol. Keys `1` to `4`.
+pub const VIEWS: [(str, str, str); 4] = [
+    ("Worktrees", "", "square.stack.3d.up.fill"), ("Easy rebase", "easy rebase", "arrow.up.circle"),
+    ("Conflicts", "conflicts", "exclamationmark.triangle"), ("Stale", "stale", "clock"),
+]
+
+pub struct State {
+    pub trees: Vec<Tree> = []
+    pub cursor: u64 = 0
+    pub mode: Mode = .Normal
+    pub filter: str = ""
+    pub branch: str = ""
+    /// Path of the worktree where `V` started a selection that runs to the cursor, or empty.
+    pub visual: str = ""
+    /// Whether issues or pull requests show instead of the worktrees.
+    pub issues: bool = false
+    pub iss: Issues = Issues {}
+    /// The one of issues and pull requests that does not show.
+    pub parked: Issues = Issues { pulls: true }
+    pub diff: Changes = Changes {}
+    /// The comments not submitted yet of the pull request that keys act on; `review_rev` counts changes.
+    pub review: Review = Review {}
+    pub review_rev: u64 = 0
+    /// The pull request made last and its worktree, and the number to open once it is fetched.
+    pub made: u64 = 0
+    pub made_from: str = ""
+    pub opening: u64 = 0
+    /// The face for code and how wide its letters are at 12 pt.
+    pub code_face: u8 = ui.FACE_MONO
+    pub code_w: f32 = 7.3
+    /// Avatars the window has loaded, by login, the longest unused first.
+    pub faces: Map<str, ui.ImageId> = Map.new<str, ui.ImageId>()
+    /// Logins whose avatar is on its way, or could not be had.
+    pub asked: Set<str> = Set.new<str>()
+    /// Unix seconds, for "3d ago".
+    pub now: u64 = 0
+    /// A worktree being made for an issue; the window goes there once it exists.
+    pub going: str = ""
+    /// First key of `gg`, `gt` or `dd`.
+    pub prefix: u32 = 0
+    /// The terminal in use, those to choose from, the folders with projects and the chosen line of
+    /// the settings. `welcome` is whether they show to a new user.
+    pub terminal: str = ""
+    pub terminals: Vec<str> = []
+    pub roots: Vec<str> = []
+    pub set_at: u64 = 0
+    pub welcome: bool = false
+    /// The folders changed while a job ran; look again once it is done.
+    pub want_scan: bool = false
+    pub note: str = ""
+    pub busy: str = ""
+    pub visible: bool = true
+    pub focused: bool = false
+    pub w: f32 = 1160.0
+    pub h: f32 = 700.0
+    pub git: str = ""
+    pub fd: i32 = -1
+}
+
+/// What the bottom bar says while a job runs.
+pub fn busy_label(job: str) -> str {
+    if job == "pr" { "Creating PR"
+    } else if job == "rebase" { "Rebasing"
+    } else if job == "push" { "Force-pushing"
+    } else if job == "fetch" { "Fetching"
+    } else if job == "add" || job == "checkout" { "Adding worktree"
+    } else if job == "remove" { "Removing"
+    } else if job == "issues" { "Syncing"
+    } else if job == "choices" { "Fetching labels"
+    } else if job == "comment" { "Posting comment"
+    } else if job == "review" { "Submitting review"
+    } else if job == "close" { "Closing"
+    } else if job == "reopen" { "Reopening"
+    } else if job == "diff" { "Fetching changes"
+    } else if is_web(job) { "Updating"
+    } else { "Scanning" }
+}
+
+/// One word for how the worktree relates to its base; also what `/` can search for.
+pub fn Tree.verdict(t: Tree) -> str {
+    if t.missing { return "missing" }
+    if !t.error.is_empty() { return "error" }
+    if t.base.is_empty() { return "no main" }
+    if t.behind == 0 { return "current" }
+    if t.conflicts.is_empty() { "easy rebase" } else { "conflicts" }
+}
+
+pub fn Tree.title(t: Tree) -> str {
+    if t.branch.is_empty() { "(detached)" } else { t.branch.clone() }
+}
+
+/// Whether the window is asking to rebase over uncommitted changes.
+pub fn State.asks_stash(s: State) -> bool {
+    s.mode is .Confirm { job, .. } && job.len() == 4 && job[3] == "stash"
+}
+
+/// Rows left after the filter, as indexes into `trees`.
+pub fn State.rows(s: State) -> Vec<u64> { s.matching(s.filter) }
+
+pub fn State.matching(s: State, filter: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let want = std.text.ascii_lower_str(filter)
+    for i in 0..s.trees.len() {
+        let t = s.trees[i]
+        let stale = if t.stale.is_empty() { "" } else { "stale" }
+        let behind = if t.behind > 0 { "behind" } else { "" }
+        let text = std.text.ascii_lower_str("${t.project} ${t.title()} ${t.verdict()} $stale $behind")
+        if text.contains(want) { out.push(i) }
+    }
+    out
+}
+
+pub fn State.selected(s: State) -> Option<Tree> {
+    let rows = s.rows()
+    if s.cursor < rows.len() { .Some(s.trees[rows[s.cursor]].clone()) } else { .None }
+}
+
+/// The selected rows, first and last included: just the cursor's when there is no selection.
+pub fn State.span(s: State) -> (u64, u64) {
+    let rows = s.rows()
+    if !s.visual.is_empty() {
+        for i in 0..rows.len() {
+            if s.trees[rows[i]].path == s.visual { return (std.num.min<u64>(i, s.cursor), std.num.max<u64>(i, s.cursor)) }
+        }
+    }
+    (s.cursor, s.cursor)
+}
+
+pub fn State.picked(s: State) -> Vec<Tree> {
+    let out: Vec<Tree> = []
+    let rows = s.rows()
+    let (from, to) = s.span()
+    for i in from..std.num.min<u64>(to + 1, rows.len()) { out.push(s.trees[rows[i]].clone()) }
+    out
+}
+
+/// Asks to remove everything selected. Main worktrees in the range are left out: git can't
+/// remove them, and a range across projects always contains some.
+fn State.ask_remove(mut s: State) {
+    let job: Vec<str> = ["remove"]
+    let n: u64 = 0
+    let path = ""
+    for t in s.picked() {
+        if t.is_main { continue }
+        n += 1
+        path = t.path.clone()
+        job.push(t.root.clone())
+        job.push(t.path.clone())
+    }
+    if n == 0 { s.note = "A project's main worktree can't be removed"; return }
+    let question = if n == 1 { "Remove the worktree at $path?" } else { "Remove $n worktrees? Their branches are kept." }
+    s.mode = .Confirm { question: move question, job: move job }
+}
+
+fn State.clamp(mut s: State) {
+    let n = s.rows().len()
+    if s.cursor >= n { s.cursor = if n == 0 { 0 } else { n - 1 } }
+}
+
+/// ctrl+d and ctrl+u.
+pub fn State.half(mut s: State, down: bool) {
+    if s.diff.on && s.diff.hits_on { for _ in 0..8 { let _ = s.press_hits(if down { 'j' } else { 'k' }, 0) }; return }
+    if s.diff.on {
+        let was = s.diff.list.offset()
+        s.wheel(if down { s.h * 0.4 } else { s.h * -0.4 })
+        // At either end only the cursor moves on.
+        if s.diff.list.offset() == was { s.diff.move_lines(15, down) }
+        return
+    }
+    if !s.issues { s.move_by(down, 8)
+    } else if s.iss.open > 0 { s.wheel(if down { s.h * 0.4 } else { s.h * -0.4 })
+    } else { s.move_issue(down, 6) }
+}
+
+pub fn State.move_by(mut s: State, down: bool, n: u64) {
+    if down { s.cursor += n } else { s.cursor = if s.cursor > n { s.cursor - n } else { 0 } }
+    s.clamp()
+}
+
+/// `}` goes to the next project's first worktree, `{` to the start of this one or the one before.
+fn State.move_project(mut s: State, down: bool) {
+    let rows = s.rows()
+    if rows.is_empty() { return }
+    let at = s.cursor
+    let last = rows.len() - 1
+    while if down { at < last } else { at > 0 } {
+        at = if down { at + 1 } else { at - 1 }
+        if at == 0 || s.trees[rows[at]].root != s.trees[rows[at - 1]].root { break }
+    }
+    s.cursor = at
+}
+
+/// The first worktree of every project whose name has `want` in it, as places in `trees`.
+pub fn State.projects(s: State, want: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let low = std.text.ascii_lower_str(want)
+    for i in 0..s.trees.len() {
+        if i > 0 && s.trees[i].root == s.trees[i - 1].root { continue }
+        if std.text.ascii_lower_str(s.trees[i].project).contains(low) { out.push(i) }
+    }
+    out
+}
+
+/// Where the selected project is among all projects.
+pub fn State.project_at(s: State) -> u64 {
+    let .Some(t) = s.selected() else { return 0 }
+    let all = s.projects("")
+    for n in 0..all.len() { if s.trees[all[n]].root == t.root { return n } }
+    0
+}
+
+pub fn State.find_project(mut s: State) {
+    s.close_diff()
+    s.prefix = 0
+    s.note = ""
+    s.iss.want = ""
+    s.iss.at = s.project_at()
+    s.mode = .Projects
+}
+
+/// Also clears the filter, which may hide the project.
+pub fn State.go_project(mut s: State, path: str) {
+    s.close_diff()
+    s.mode = .Normal
+    s.visual = ""
+    s.filter = ""
+    s.select_path(path)
+}
+
+pub fn State.browse(mut s: State, down: bool) {
+    if s.diff.on { let at = s.diff.pick; if down { s.diff.pick_commit(at + 1) } else if at > 0 { s.diff.pick_commit(at - 1) }; return }
+    let at: Option<u64> = if s.issues { .Some(s.iss.view) } else { .None }
+    if !s.issues { for i in 0..VIEWS.len() { if s.filter == VIEWS[i].1 { at = .Some(i) } } }
+    // Something typed in the filter is no view; from there the first one comes next.
+    let to: u64 = if at is .Some(i) { if down { i + 1 } else if i > 0 { i - 1 } else { return } } else { 0 }
+    if to < VIEWS.len() { let _ = s.act('1' + to.to_u32()) }
+}
+
+pub fn State.select_path(mut s: State, path: str) {
+    let rows = s.rows()
+    for i in 0..rows.len() { if s.trees[rows[i]].path == path { s.cursor = i } }
+}
+
+/// Takes a finished job's answer, keeping the cursor on the same worktree.
+pub fn State.take_report(mut s: State, json: str) {
+    s.busy = ""
+    let r = std.json.decode<Report>(json) catch {
+        std.json.Bad { .. } => { s.note = "The git job stopped unexpectedly"; return }
+    }
+    let was = if s.selected() is .Some(t) { t.path.clone() } else { "" }
+    if !r.message.is_empty() { s.note = r.message.clone() }
+    s.trees = r.trees.clone()
+    if !r.pr.is_empty() {
+        let p = r.pr.split("/")
+        s.made = std.num.parse_u64(p[p.len() - 1]) ?? 0
+        s.made_from = r.pr_from.clone()
+        if s.made > 0 && !s.diff.on { s.note = "Created PR #${s.made}. ⌘O opens it" }
+    }
+    let from = s.made_from.clone()
+    if !s.trees.any({ t => t.path == from }) { s.made = 0 }
+    s.git = r.git.clone()
+    s.clamp()
+    s.select_path(was)
+    let anchor = s.visual.clone()
+    if !s.trees.any({ t => t.path == anchor }) { s.visual = "" }
+    let going = s.going.clone()
+    if !going.is_empty() {
+        s.going = ""
+        if s.trees.any({ t => t.path == going }) { s.issues = false; s.filter = ""; s.select_path(going) }
+    }
+}
+
+pub fn State.press(mut s: State, ch: u32) -> Do {
+    if s.mode is .Confirm { job, .. } {
+        let go = job.clone()
+        s.mode = .Normal
+        s.note = ""
+        // Rebasing over local changes: `y` leaves them stashed, `p` pops them afterwards.
+        if ch == 'p' && go.len() == 4 && go[3] == "stash" { go[3] = "pop"; return .Job(move go) }
+        if ch == 'y' { s.visual = "" }
+        if ch == 'y' && go[0] == "checkout" { s.going = new_path(go[1], go[3]) }
+        return if ch == 'y' { .Job(move go) } else { .Nothing }
+    }
+    let prefix = s.prefix
+    s.prefix = 0
+    s.note = ""
+    if prefix == 'g' && ch == 't' && !s.diff.on { s.show_tab((s.tab() + 1) % 3); return .Nothing }
+    if s.diff.on { return s.press_diff(ch, prefix) }
+    if s.issues { return s.press_issue(ch, prefix) }
+    if ch == 'j' { s.move_by(true, 1); return .Nothing }
+    if ch == 'k' { s.move_by(false, 1); return .Nothing }
+    if ch == 'G' { s.cursor = std.u64.MAX; s.clamp(); return .Nothing }
+    if ch == 'g' { if prefix == 'g' { s.cursor = 0 } else { s.prefix = ch }; return .Nothing }
+    if ch == '}' { s.move_project(true); return .Nothing }
+    if ch == '{' { s.move_project(false); return .Nothing }
+    if ch == '/' { s.visual = ""; s.mode = .Filter; return .Nothing }
+    if ch >= '1' && ch <= '4' { s.visual = ""; s.filter = VIEWS[(ch - '1').to_u64()].1.clone(); s.cursor = 0; return .Nothing }
+    if ch == 'R' { return .Job(["scan"]) }
+    if ch == 'q' { return .Hide }
+    if ch == 'Q' { return .Quit }
+    let .Some(t) = s.selected() else { return .Nothing }
+    if ch == 'V' { s.visual = if s.visual.is_empty() { t.path.clone() } else { "" }; return .Nothing }
+    if !s.visual.is_empty() {
+        if ch == 'd' { s.ask_remove() } else { s.note = "A selection can only be removed: d, or Esc to cancel" }
+        return .Nothing
+    }
+    if ch == 'l' || ch == 'o' { return s.open() }
+    if ch == 'y' { s.note = "Copied ${t.path}"; return .Copy(t.path.clone()) }
+    if ch == 'a' { s.branch = ""; s.mode = .NewBranch; return .Nothing }
+    if ch == 'f' { return .Job(["fetch", t.root.clone()]) }
+    if ch == 'p' { return s.ask_pr(t) }
+    if ch == 'P' {
+        if t.base == t.branch || t.base == "origin/${t.branch}" { s.note = "Bunkai never force-pushes ${t.branch}"; return .Nothing }
+        if t.remote_only == 0 { s.note = "Nothing to force-push: origin has no other version of this branch"; return .Nothing }
+        let commits = if t.remote_only == 1 { "1 commit" } else { "${t.remote_only} commits" }
+        s.mode = .Confirm {
+            question: "Force-push ${t.branch}? This replaces $commits on origin, unless someone else pushed."
+            job: ["push", t.path.clone(), t.branch.clone()]
+        }
+        return .Nothing
+    }
+    if ch == 'r' {
+        if t.missing || t.base.is_empty() || t.behind == 0 { s.note = "Nothing to rebase"; return .Nothing }
+        let warn = if t.conflicts.is_empty() { "" } else { " Conflicts are expected; it rolls back if it hits any." }
+        let job: Vec<str> = ["rebase", t.path.clone(), t.base.clone()]
+        let ask = "Rebase ${t.title()} onto ${t.base}?"
+        if !t.local.is_empty() {
+            job.push("stash")
+            ask = "Rebase onto ${t.base} with ${t.local.len()} local changes in the way?"
+        }
+        s.mode = .Confirm { question: "$ask$warn", job: move job }
+    }
+    if ch == 'd' {
+        if prefix != 'd' { s.prefix = ch; return .Nothing }
+        s.ask_remove()
+    }
+    .Nothing
+}
+
+pub fn State.act(mut s: State, ch: u32) -> Do {
+    s.mode = .Normal
+    // One click on Remove is `dd`; the question that follows is the safeguard.
+    s.prefix = if ch == 'd' { ch } else { 0 }
+    s.press(ch)
+}
+
+/// `⌘O`: shows the pull request that was just made in the PRs tab. It may still have to be fetched.
+pub fn State.open_made(mut s: State) {
+    if s.made == 0 { return }
+    let from = s.made_from.clone()
+    s.go_project(from)
+    s.show_tab(2)
+    s.iss.open = 0
+    s.iss.view = 0
+    s.iss.filter = ""
+    s.iss.refilter(0)
+    s.iss.want_sync = true
+    s.opening = s.made
+    s.note = "Opening #${s.made}…"
+}
+
+/// Opens the awaited pull request once it is here. `last` is whether nothing more is coming.
+pub fn State.arrive(mut s: State, last: bool) {
+    let n = s.opening
+    if n == 0 { return }
+    // Something else was chosen meanwhile.
+    let here = if s.selected() is .Some(t) { t.path == s.made_from } else { false }
+    if s.tab() != 2 || !here || s.iss.open > 0 { s.opening = 0; return }
+    if s.iss.find(n) is .Some(_) { s.opening = 0; s.note = ""; s.read(n) } else if last { s.opening = 0; s.note = "GitHub does not list #$n yet. R looks again" }
+}
+
+pub fn State.web(mut s: State, pulls: bool) -> Do {
+    let .Some(t) = s.selected() else { return .Nothing }
+    if t.repo.is_empty() { s.note = "${t.project} has no origin on GitHub"; return .Nothing }
+    .Browse("https://${t.repo}${if pulls { "/pulls" } else { "" }}")
+}
+
+fn State.ask_pr(mut s: State, t: Tree) -> Do {
+    let base = if t.base.starts_with("origin/") { t.base[7..t.base.len()].clone() } else { t.base.clone() }
+    let changes = if t.dirty == 1 { "1 uncommitted change" } else { "${t.dirty} uncommitted changes" }
+    s.note = if t.missing { "That folder is gone; dd removes the entry"
+    } else if t.branch.is_empty() { "Not on a branch, so there is nothing to make a PR of"
+    } else if t.repo.is_empty() || base.is_empty() { "A PR needs an origin on GitHub with a main branch"
+    } else if t.branch == base { "This is $base itself; a PR needs a branch of its own"
+    } else if t.ahead == 0 { if t.dirty > 0 { "Nothing to make a PR of yet: $changes, no commits" } else { "Nothing to make a PR of yet: no commits that aren't in ${t.base}" }
+    } else { "" }
+    if !s.note.is_empty() { return .Nothing }
+    let repo = if t.repo.starts_with("github.com/") { t.repo[11..t.repo.len()].clone() } else { t.repo.clone() }
+    let commits = if t.ahead == 1 { "1 commit" } else { "${t.ahead} commits" }
+    let left = if t.dirty > 0 { " Not included: $changes." } else { "" }
+    .AskPr(PrAsk {
+        job: ["pr", t.path.clone(), t.branch.clone(), move base, t.repo.clone()]
+        title: t.branch.clone()
+        head: "Create PR on $repo"
+        info: "Pushes ${t.branch} and asks to merge its $commits into ${t.base}.$left"
+    })
+}
+
+fn State.open(mut s: State) -> Do {
+    let .Some(t) = s.selected() else { return .Nothing }
+    if t.missing { s.note = "That folder is gone; dd removes the entry"; return .Nothing }
+    .Open(t.path.clone())
+}
+
+pub fn State.enter(mut s: State) -> Do {
+    match s.mode {
+        .Normal => s.press('o')
+        .Filter | .Search => { s.mode = .Normal; .Nothing }
+        .Choose { .. } => { s.toggle_choice(); .Nothing }
+        .Settings => s.choose_setting()
+        .Projects => {
+            let found = s.projects(s.iss.want)
+            if s.iss.at < found.len() { s.go_project(s.trees[found[s.iss.at]].path.clone()) }
+            .Nothing
+        }
+        .NewBranch => {
+            s.mode = .Normal
+            let name = s.branch.trim()
+            let .Some(t) = s.selected() else { return .Nothing }
+            if s.issues { s.going = new_path(t.root, name) }
+            if name.is_empty() { .Nothing } else { .Job(["add", t.root.clone(), move name, t.base.clone()]) }
+        }
+        .Confirm { .. } => .Nothing
+    }
+}
+
+pub fn State.input(mut s: State, text: str) {
+    if s.mode is .Choose { .. } | .Projects { s.iss.want = text.clone(); s.iss.at = 0
+    } else if s.mode is .Search { s.search_input(text)
+    } else if s.mode is .Filter && s.issues { s.iss.filter = text.clone(); s.iss.refilter(0)
+    } else if s.mode is .Filter { s.filter = text.clone(); s.cursor = 0 } else { s.branch = text.clone() }
+}
+
+/// Escape leaves the current mode, then drops the selection, then clears the filter, then hides the window.
+pub fn State.escape(mut s: State) -> Do {
+    s.prefix = 0
+    s.note = ""
+    if s.diff.on && s.mode is .Normal | .Search { s.escape_diff(); return .Nothing }
+    if s.issues { return s.escape_issue() }
+    if s.mode is .Normal {
+        if !s.visual.is_empty() { s.visual = ""; return .Nothing }
+        if s.filter.is_empty() { return .Hide }
+        s.filter = ""
+    } else {
+        if s.mode is .Filter { s.filter = "" }
+        s.mode = .Normal
+    }
+    s.clamp()
+    .Nothing
+}
+
+/// The menu-bar menu, in the line format `tray.m` reads.
+pub fn State.menu(s: State) -> str {
+    let out = ""
+    let root = ""
+    for t in s.trees {
+        if t.root != root { root = t.root.clone(); out.push("P\t${t.project}\n") }
+        let extra = if t.behind > 0 { "  ·  ${t.behind} behind, ${t.verdict()}" } else { "" }
+        let stale = if t.stale.is_empty() { "" } else { "  ·  stale" }
+        out.push("T\t${t.path}\t${t.title()}$extra$stale\n")
+    }
+    out
+}

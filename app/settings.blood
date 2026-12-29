@@ -1,0 +1,194 @@
+/// The settings: which terminal worktrees open in and which folders have the projects. A new user
+/// sees them first, because no terminal is chosen yet.
+namespace bunkai
+
+/// A line that can be chosen; the numbers are places in `terminals` and `roots`.
+@derive(Copy, std.Eq)
+pub enum Setting { Terminal(u64), OtherApp, Root(u64), AddRoot, Done }
+
+/// `/Applications/Ghostty.app` as `Ghostty`.
+pub fn app_name(path: str) -> str {
+    let name = base_name(path)
+    if name.ends_with(".app") { name[0..name.len() - 4].clone() } else { name }
+}
+
+/// The text of the config with this terminal and these folders; all other lines stay.
+pub fn with_settings(text: str, terminal: str, roots: Vec<str>, home: str) -> str {
+    let out = ""
+    for l in text.lines() {
+        let t = l.trim()
+        if !t.starts_with("terminal ") && !t.starts_with("root ") { out.push("$l\n") }
+    }
+    for r in roots { out.push(if !home.is_empty() && r.starts_with("$home/") { "root ~${r[home.len()..r.len()]}\n" } else { "root $r\n" }) }
+    if !terminal.is_empty() { out.push("terminal $terminal\n") }
+    out
+}
+
+/// Changes the config; false when that fails.
+fn store_settings(path: str, terminal: str, roots: Vec<str>, home: str) -> bool needs { std.sys.Fs } {
+    // Each setting is one line.
+    if terminal.contains("\n") || roots.any({ r => r.contains("\n") }) { return false }
+    try {
+        // A config that is there but cannot be read must not be replaced.
+        let text = if std.sys.Fs.exists(path)? { std.sys.Fs.read_text(path)? } else { "" }
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+        // `save` puts a new file in place, which would cut a link into someone's dotfiles.
+        save(std.sys.Fs.resolve(path)?, with_settings(text, terminal, roots, home))?
+        true
+    } catch { _ => false }
+}
+
+/// Shows the settings; the terminals to choose from follow with `take_terminals`.
+pub fn State.open_settings(mut s: State, c: Config) {
+    s.close_diff()
+    s.prefix = 0
+    s.note = ""
+    s.welcome = c.terminal.is_empty()
+    s.terminal = c.terminal.clone()
+    s.roots = c.roots.clone()
+    s.mode = .Settings
+}
+
+/// Whether the config means this app; it can hold a path or just a name.
+fn State.uses(s: State, path: str) -> bool {
+    s.terminal == path || std.text.ascii_lower_str(s.terminal) == std.text.ascii_lower_str(app_name(path))
+}
+
+/// Takes the terminals on this Mac, a path on each line, and points at the one in use or else at Apple's.
+pub fn State.take_terminals(mut s: State, text: str) {
+    s.terminals = [l.clone() for l in text.lines() if !l.is_empty()]
+    s.point_at_terminal()
+}
+
+/// Also lists the one in use when macOS does not count it as a terminal.
+fn State.point_at_terminal(mut s: State) {
+    let known = false
+    for t in s.terminals { if s.uses(t) { known = true } }
+    if !known && !s.terminal.is_empty() { s.terminals.push(s.terminal.clone()) }
+    s.set_at = 0
+    for i in 0..s.terminals.len() {
+        let t = s.terminals[i].clone()
+        if if s.terminal.is_empty() { app_name(t) == "Terminal" } else { s.uses(t) } { s.set_at = i }
+    }
+}
+
+pub fn State.settings_rows(s: State) -> Vec<Setting> {
+    let out: Vec<Setting> = [.Terminal(i) for i in 0..s.terminals.len()]
+    out.push(.OtherApp)
+    for i in 0..s.roots.len() { out.push(.Root(i)) }
+    out.push(.AddRoot)
+    out.push(.Done)
+    out
+}
+
+fn State.point_at(mut s: State, row: Setting) {
+    let rows = s.settings_rows()
+    for i in 0..rows.len() { if rows[i] == row { s.set_at = i } }
+}
+
+pub fn State.choose_setting(mut s: State) -> Do {
+    let rows = s.settings_rows()
+    if s.set_at >= rows.len() { return .Nothing }
+    match rows[s.set_at] {
+        .Terminal(i) => .Save(s.terminals[i].clone(), s.roots.clone())
+        .OtherApp => .Pick("terminal")
+        .Root(_) => { s.note = "d stops looking in this folder"; .Nothing }
+        .AddRoot => .Pick("root")
+        .Done => { s.mode = .Normal; s.note = ""; .Nothing }
+    }
+}
+
+/// `without` is a folder to leave out of the new ones: the usual one, when it does not exist.
+pub fn State.add_root(mut s: State, path: str, without: str) -> Do {
+    if s.roots.contains(path) { s.note = "Bunkai already looks in ${short_path(path)}"; return .Nothing }
+    let roots = [r.clone() for r in s.roots if r != without]
+    roots.push(path.clone())
+    .Save(s.terminal.clone(), move roots)
+}
+
+pub fn State.drop_root(mut s: State, at: u64) -> Do {
+    if at >= s.roots.len() { return .Nothing }
+    if s.roots.len() == 1 { s.note = "Bunkai needs a folder to look in; add another one first"; return .Nothing }
+    .Save(s.terminal.clone(), [s.roots[i].clone() for i in 0..s.roots.len() if i != at])
+}
+
+/// Takes over what is now in the config. Answers whether the projects must be looked up again.
+pub fn State.saved(mut s: State, terminal: str, roots: Vec<str>) -> bool {
+    if s.roots != roots {
+        let more = roots.len() >= s.roots.len()
+        s.roots = roots.clone()
+        s.note = "Looking for projects in ${std.text.join([short_path(r) for r in roots], ", ")}"
+        if more { s.point_at(.Done) }
+        return true
+    }
+    s.terminal = terminal.clone()
+    s.note = "Worktrees open in ${app_name(terminal)} from now on"
+    s.point_at_terminal()
+    // What is left for a new user: a folder with projects, unless the usual one has them.
+    if s.welcome { s.point_at(if s.trees.is_empty() { .AddRoot } else { .Done }) }
+    false
+}
+
+fn draw_settings(s: State, mut v: ui.View<Msg>) {
+    let title = v.style(ink(TEXT, 18.0, ui.FACE_SEMIBOLD))
+    let head = v.style(ink(TEXT, 13.0, ui.FACE_SEMIBOLD))
+    let muted = v.style(ink(MUTED, 12.0, ui.FACE_REGULAR))
+    let rows = s.settings_rows()
+    // The two headings are lines too, so the scroll position counts them.
+    let lines: Vec<(bool, u64)> = []
+    let at: u64 = 0
+    for i in 0..rows.len() {
+        if i == 0 || rows[i] == .Root(0) { lines.push((true, i)) }
+        if i == s.set_at { at = lines.len() }
+        lines.push((false, i))
+    }
+    v.col("settings", ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets.all(20.0) }) { mut v =>
+        v.text("title", if s.welcome { "Welcome to Bunkai" } else { "Settings" }, title)
+        v.col("lines", ui.Box { w: .Fixed(520.0), h: .Hug }) { mut v =>
+            let (from, to) = window_of(lines.len(), at, s.h - 190.0, SET_H)
+            for n in from..to {
+                let (heading, i) = lines[n]
+                if !heading { draw_setting(s, rows[i], i, mut v); continue }
+                let (name, about) = if i == 0 {
+                    (if s.welcome { "Which terminal do you use?" } else { "Terminal" }, "Worktrees open in it")
+                } else { (if s.welcome { "Where are your projects?" } else { "Project folders" }, "Bunkai looks for git projects in these") }
+                v.row_at("head", i, ui.Box { h: .Fixed(SET_H), gap: 10.0, align: .End, pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 7.0 } }) { mut v =>
+                    v.text_box("name", name, .Hug, .Hug, head)
+                    v.text("about", about, muted)
+                }
+            }
+        }
+    }
+}
+
+const SET_H: f32 = 36.0
+
+fn draw_setting(s: State, row: Setting, i: u64, mut v: ui.View<Msg>) {
+    let on = i == s.set_at
+    let (symbol, name, place) = match row {
+        .Terminal(k) => ("terminal", app_name(s.terminals[k]), short_path(s.terminals[k]))
+        .OtherApp => ("ellipsis", "Other app…", "")
+        .Root(k) => ("folder", short_path(s.roots[k]), "")
+        .AddRoot => ("plus", "Add folder…", "")
+        .Done => ("checkmark.circle", "Done", "")
+    }
+    let box = v.style(ui.Style { radius: 7.0, clip_children: true, bg: .Some(rgb(if on { 0x33333d } else { CENTER_BG })), hover_bg: .Some(rgb(if on { 0x33333d } else { 0x1d1d22 })) })
+    let text = v.style(ink(if on { 0xffffff } else { BODY }, 13.0, ui.FACE_MEDIUM))
+    let small = v.style(ink(MUTED, 12.0, ui.FACE_REGULAR))
+    v.row_at("setting", i, ui.Box { h: .Fixed(SET_H), gap: 10.0, align: .Center, style: box, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+        v.on_click(.Setting { at: i })
+        icon(mut v, symbol, if on { TEXT } else { MUTED })
+        v.text("name", fit(name, 380.0, S_BODY), text)
+        v.space()
+        if row is .Terminal(k) {
+            v.text("place", fit(place, 300.0, S_BODY), small)
+            if s.uses(s.terminals[k]) { v.row("used", ui.Box { w: .Fixed(18.0), h: .Hug }) { mut v => icon(mut v, "checkmark", VIOLET) } }
+        }
+        if row is .Root(k) {
+            v.row("drop", ui.Box { w: .Hug, h: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                v.on_click(.DropRoot { at: k })
+                v.text("label", if on { "Remove  d" } else { "Remove" }, small)
+            }
+        }
+    }
+}

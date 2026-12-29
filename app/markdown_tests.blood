@@ -1,0 +1,50 @@
+namespace bunkai
+
+/// `text{style}` for each piece, lines separated by `/`.
+priv fn sketch(source: str, width: f32) -> str {
+    let rows: Vec<str> = []
+    for l in layout(source, width) {
+        let row = l.bullet.clone()
+        for s in l.spans { row.push(if s.gap { " " } else { "" }); row.push("${s.text}{${s.style}}") }
+        rows.push(if l.rule { "---" } else { row.clone() })
+    }
+    std.text.join(rows, "/")
+}
+
+test "inline styles, links and names with underscores" {
+    assert sketch("a **b c** `d e`.", 500.0) == "a{0} b c{1} d e{2}.{0}"
+    assert sketch("use snake_case_name and _this_ *too*", 500.0) == "use snake_case_name and this too{0}"
+    assert sketch("2 * 3 * 4 and List<int>", 500.0) == "2 * 3 * 4 and List<int>{0}"
+    assert sketch("&lt;b&gt; \\*x\\*", 500.0) == "<b> *x*{0}"
+    let l = layout("see [docs](https://x.y/a_b) (https://z.w/q). ![shot](https://i.mg/1.png)<br><img width=\"3\" src=\"https://i.mg/2.png\">", 900.0)
+    let urls: Vec<str> = []
+    for s in l[0].spans { if s.style == S_LINK { urls.push(s.url.clone()) } }
+    assert std.text.join(urls, " ") == "https://x.y/a_b https://z.w/q https://i.mg/1.png https://i.mg/2.png"
+}
+
+test "blocks: headings, lists, tasks, quotes, code, rules and hidden comments" {
+    assert sketch("# T\ntext\n\n- a\n  - [x] b\n1. c", 500.0) == "T{4}/text{0}//•a{0}/☑b{0}/1.c{0}"
+    assert sketch("<!-- fill\nin -->\nhi\n---\n> q", 500.0) == "hi{0}/---/q{0}"
+    assert layout("> q", 500.0)[0].quote
+    let code = layout("```py\n  x = *a*\n\n# no heading\n```\nend", 500.0)
+    assert code[0].code && code[0].spans[0].text == "  x = *a*" && code[2].spans[0].text == "# no heading"
+    // An unclosed fence, and unclosed marks, must not lose text or hang.
+    assert sketch("```\nx", 500.0) == "x{2}"
+    assert sketch("a ** b ` c [d](e", 500.0) == "a ** b ` c [d](e{0}"
+    assert layout("", 500.0).is_empty() && layout("\n\n<!-- x", 500.0).is_empty()
+}
+
+test "nothing is wider than the line, and nothing is lost" {
+    let long = "https://example.com/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    for source in ["The quick brown fox jumps over the lazy dog and keeps going for quite a while longer", long.clone(), "x $long y", "**bold**`some_code_that_is_long`plainplainplain`more_code`**bold**", "héé 日本語日本語日本語日本語日本語日本語 ok", "```\n$long\n```"] {
+        let all = ""
+        for l in layout(source, 200.0) {
+            let w: f32 = 0.0
+            for s in l.spans { w += text_w(s.text, s.style); all.push(s.text) }
+            assert w <= 200.0
+        }
+        assert all.replace(" ", "") == source.replace(" ", "").replace("`", "").replace("**", "").replace("\n", "")
+    }
+    assert text_w(fit("A long title that cannot fit here", 100.0, S_BODY), S_BODY) <= 100.0
+    assert fit("ok", 100.0, S_BODY) == "ok" && fit("日本語日本語", 40.0, S_BODY).ends_with("…")
+}

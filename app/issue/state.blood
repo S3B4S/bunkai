@@ -1,0 +1,429 @@
+/// The Issues and PRs tabs: what it shows and what each key does. No I/O, like `app/state.blood`.
+namespace bunkai
+
+/// Sidebar views of the Issues tab, keys `1` to `4`: label and SF Symbol.
+pub const ISSUE_VIEWS: [(str, str); 4] = [
+    ("Open", "circle.dotted"), ("Assigned to me", "person"), ("Created by me", "pencil"), ("Recently closed", "checkmark.circle"),
+]
+/// The same for pull requests.
+pub const PULL_VIEWS: [(str, str); 4] = [
+    ("Open", "arrow.triangle.pull"), ("Needs my review", "eye"), ("Created by me", "pencil"), ("Recently closed", "checkmark.circle"),
+]
+const ISSUE_H: f32 = 48.0
+const POST_H: f32 = 52.0
+
+pub struct Issues {
+    /// Whether these are pull requests.
+    pub pulls: bool = false
+    /// The repository on show, as `github.com/owner/name`.
+    pub repo: str = ""
+    pub index: Index = Index {}
+    /// Lower-case text to search, one for each issue in `index`.
+    pub hay: Vec<str> = []
+    pub view: u64 = 0
+    pub filter: str = ""
+    /// Issues left after view and filter, as places in `index`.
+    pub rows: Vec<u64> = []
+    pub cursor: u64 = 0
+    pub list: ui.VList = no_list()
+    /// The issue being read, or 0.
+    pub open: u64 = 0
+    pub thread: Thread = Thread { n: 0 }
+    /// Goes up when `thread` may have changed.
+    pub thread_rev: u64 = 0
+    pub lines: Vec<Line> = []
+    pub page: ui.VList = no_list()
+    pub width: f32 = 0.0
+    pub height: f32 = 0.0
+    pub choices: Choices = Choices {}
+    /// The picker: what is typed, and the row Enter toggles.
+    pub want: str = ""
+    pub at: u64 = 0
+    /// Changes to send, in order, and what should be fetched when nothing else is going on.
+    pub queue: Vec<Vec<str>> = []
+    pub want_sync: bool = false
+    pub want_choices: bool = false
+    pub want_thread: bool = false
+    /// The web job that is running, and whether a thread is being fetched beside it.
+    pub busy: str = ""
+    pub reading: bool = false
+}
+
+fn no_list() -> ui.VList { ui.VList.from(0, 0, [], [], 0.0, 0.0) }
+
+fn list_of(heights: Vec<f32>, view: f32) -> ui.VList {
+    let hs: Vec<i64> = [ui.engine.height_units(h) for h in heights]
+    let heads: Vec<bool> = [false for _ in heights]
+    ui.VList.from(heights.len(), 0, hs, heads, view, 120.0)
+}
+
+/// Scrolls just enough to have all of row `i` in view.
+fn reveal(mut l: ui.VList, i: u64) {
+    if i >= l.len() { return }
+    let top = l.rows.top(i)
+    let bottom = top + l.rows.height(i)
+    if top < l.offset() { let _ = l.scroll_to(top) } else if bottom > l.offset() + l.view { let _ = l.scroll_to(bottom - l.view) }
+}
+
+pub fn Issues.find(x: Issues, n: u64) -> Option<Issue> {
+    for i in x.index.issues { if i.n == n { return .Some(i.clone()) } }
+    .None
+}
+
+/// The issue that keys act on: the open one, or else the one under the cursor.
+pub fn Issues.current(x: Issues) -> Option<Issue> {
+    if x.open > 0 { return x.find(x.open) }
+    if x.cursor < x.rows.len() { .Some(x.index.issues[x.rows[x.cursor]].clone()) } else { .None }
+}
+
+pub fn Issues.in_view(x: Issues, i: Issue, view: u64) -> bool {
+    if view == 3 { return i.closed }
+    if i.closed { return false }
+    if view == 1 { if x.pulls { i.pull.asked.contains(x.index.me) } else { i.people.contains(x.index.me) } } else if view == 2 { i.author == x.index.me } else { true }
+}
+
+pub fn Issues.count(x: Issues, view: u64) -> u64 {
+    let n: u64 = 0
+    for i in x.index.issues { if x.in_view(i, view) { n += 1 } }
+    n
+}
+
+/// Works out the rows again. The cursor goes to issue `keep` if that is still there.
+pub fn Issues.refilter(mut x: Issues, keep: u64) {
+    let terms = std.text.ascii_lower_str(x.filter).split(" ")
+    let rows: Vec<u64> = []
+    for i in 0..x.index.issues.len() {
+        if !x.in_view(x.index.issues[i], x.view) { continue }
+        if terms.any({ t => !x.hay[i].contains(t) }) { continue }
+        rows.push(i)
+    }
+    let was = x.list.offset()
+    x.rows = move rows
+    if keep == 0 { x.cursor = 0 }
+    for r in 0..x.rows.len() { if x.index.issues[x.rows[r]].n == keep { x.cursor = r } }
+    if x.cursor >= x.rows.len() { x.cursor = if x.rows.is_empty() { 0 } else { x.rows.len() - 1 } }
+    x.list = list_of([ISSUE_H for _ in x.rows], x.height)
+    if keep > 0 { let _ = x.list.scroll_to(was) }
+    let at = x.cursor
+    reveal(mut x.list, at)
+}
+
+/// Review and checks in words, for the list and to search for.
+pub fn Pull.review_word(p: Pull) -> str {
+    if p.review == "APPROVED" { "Approved" } else if p.review == "CHANGES_REQUESTED" { "Changes requested" } else if p.review == "REVIEW_REQUIRED" { "Review required" } else { "" }
+}
+
+pub fn Pull.checks_word(p: Pull) -> str {
+    if p.checks.is_empty() { "" } else if p.checks == "SUCCESS" { "Passing" } else if p.checks == "PENDING" || p.checks == "EXPECTED" { "Running" } else { "Failing" }
+}
+
+fn Pull.words(p: Pull) -> str { "${p.head} ${p.review_word()} ${p.checks_word()} ${if p.draft { "draft" } else { "" }} ${std.text.join(p.asked, " ")}" }
+
+pub fn Issue.state_word(i: Issue) -> str {
+    if i.pull.merged { "Merged" } else if i.closed { "Closed" } else if i.pull.draft { "Draft" } else { "Open" }
+}
+
+/// Where the stored copy is, and the name of a job for these.
+pub fn Issues.dir(x: Issues, repo: str) -> str needs { std.sys.Env } { "${cache_dir(repo)}${if x.pulls { "/pulls" } else { "" }}" }
+pub fn Issues.job(x: Issues, name: str) -> str { if x.pulls { "pr-$name" } else { name.clone() } }
+
+/// Shows what was read from disk.
+pub fn Issues.load(mut x: Issues, move index: Index) {
+    let keep = if x.cursor < x.rows.len() { x.index.issues[x.rows[x.cursor]].n } else { 0 }
+    x.index = move index
+    x.hay = [std.text.ascii_lower_str("#${i.n} ${i.title} ${i.author} ${std.text.join([l.name.clone() for l in i.labels], " ")} ${std.text.join(i.people, " ")} ${i.pull.words()}") for i in x.index.issues]
+    x.refilter(keep)
+}
+
+/// Another project: starts from its stored issues while a sync looks for news.
+pub fn Issues.switch(mut x: Issues, repo: str, move index: Index, move choices: Choices) {
+    x.repo = repo.clone()
+    x.open = 0
+    x.thread = Thread { n: 0 }
+    x.lines = []
+    x.rows = []
+    x.cursor = 0
+    x.list = no_list()
+    x.choices = move choices
+    x.load(move index)
+    x.want_sync = !repo.is_empty()
+    x.want_choices = !repo.is_empty()
+    x.want_thread = false
+}
+
+/// Lays out the open issue and its comments, keeping the scroll position.
+pub fn Issues.set_thread(mut x: Issues, move t: Thread) {
+    let same = x.thread.n == t.n
+    let was = if same { x.page.offset() } else { 0 }
+    x.thread = move t
+    x.thread_rev += 1
+    let lines: Vec<Line> = []
+    let width = std.num.min<f32>(x.width - 24.0, 780.0)
+    for i in 0..x.thread.comments.len() + 1 {
+        lines.push(Line { h: POST_H, post: i + 1 })
+        let body = if i == 0 { x.thread.body.clone() } else { x.thread.comments[i - 1].body.clone() }
+        let text = layout(body, width)
+        if i == 0 && text.is_empty() { lines.push(Line { h: 20.0, spans: [Span { text: "No description." }] }) }
+        lines.append_move(move text)
+        if i == 0 {
+            for c in x.thread.detail.checks {
+                if c.state == "bad" { lines.push(Line { h: 22.0, indent: 20.0, bullet: "✗", spans: [Span { text: fit("${c.name} failed", width - 20.0, S_LINK), style: S_LINK, url: c.url.clone() }] }) }
+            }
+        }
+        lines.push(Line { h: 14.0 })
+    }
+    x.page = list_of([l.h for l in lines], x.height - 58.0)
+    x.lines = move lines
+    let _ = x.page.scroll_to(was)
+}
+
+/// The room for the list or the issue, which decides where lines break.
+pub fn Issues.resize(mut x: Issues, width: f32, height: f32) {
+    if width == x.width && height == x.height { return }
+    x.width = width
+    x.height = height
+    let keep = if x.cursor < x.rows.len() { x.index.issues[x.rows[x.cursor]].n } else { 0 }
+    x.refilter(keep)
+    if x.thread.n > 0 { let t = x.thread.clone(); x.set_thread(move t) }
+}
+
+/// `1234-fix-the-login`, to start a branch with.
+pub fn slug(i: Issue) -> str {
+    let out = "${i.n}"
+    let word = ""
+    let title = std.text.ascii_lower_str(i.title)
+    for at in 0..title.len() + 1 {
+        let b: u8 = if at < title.len() { title.byte(at) } else { ' ' }
+        if is_word(b) && b < 128 { word.push(title[at..at + 1]); continue }
+        if word.is_empty() { continue }
+        if out.len() + word.len() > 45 { break }
+        out.push("-$word")
+        word = ""
+    }
+    out
+}
+
+pub fn ago(now: u64, then: u64) -> str {
+    let s = if now > then { now - then } else { 0 }
+    if s < 60 { "just now" } else if s < 3600 { "${s / 60}m ago" } else if s < 86_400 { "${s / 3600}h ago"
+    } else if s < 86_400 * 30 { "${s / 86_400}d ago" } else if s < 86_400 * 365 { "${s / (86_400 * 30)}mo ago" } else { "${s / (86_400 * 365)}y ago" }
+}
+
+/// 0 for worktrees, 1 for issues, 2 for pull requests.
+pub fn State.tab(s: State) -> u64 { if !s.issues { 0 } else if s.iss.pulls { 2 } else { 1 } }
+
+/// Exchanges the issues with the pull requests; whichever is in `iss` is what shows.
+pub fn State.swap(mut s: State) {
+    let was = s.iss.clone()
+    s.iss = s.parked.clone()
+    s.parked = move was
+}
+
+/// Lines up a job for GitHub with the others of its kind.
+pub fn State.send(mut s: State, move job: Vec<str>) {
+    if job[0].starts_with("pr-") == s.iss.pulls { s.iss.queue.push(move job) } else { s.parked.queue.push(move job) }
+}
+
+pub fn State.show_tab(mut s: State, tab: u64) {
+    if s.tab() == tab { if s.mode is .Settings { s.mode = .Normal }; return }
+    s.close_diff()
+    let issues = tab > 0
+    s.issues = issues
+    if issues && s.iss.pulls != (tab == 2) { s.swap() }
+    s.mode = .Normal
+    s.visual = ""
+    s.note = ""
+    // A filter may hide the project; without a selection there is nothing to show issues of.
+    if issues && s.selected() is .None { s.filter = "" }
+    if issues { s.iss.want_sync = true }
+}
+
+pub fn State.read(mut s: State, n: u64) {
+    let .Some(i) = s.iss.find(n) else { return }
+    s.iss.open = i.n
+    for r in 0..s.iss.rows.len() { if s.iss.index.issues[s.iss.rows[r]].n == n { s.iss.cursor = r } }
+    let at = s.iss.cursor
+    reveal(mut s.iss.list, at)
+}
+
+fn State.move_issue(mut s: State, down: bool, by: u64) {
+    let last = if s.iss.rows.is_empty() { 0 } else { s.iss.rows.len() - 1 }
+    let at = s.iss.cursor
+    at = if down { std.num.min<u64>(last, at + by) } else if at > by { at - by } else { 0 }
+    s.iss.cursor = at
+    reveal(mut s.iss.list, at)
+}
+
+pub fn State.wheel(mut s: State, dy: f32) {
+    let _ = if s.diff.on { let _ = s.diff.list.scroll_by(dy); s.diff.keep_in_sight(); return } else if s.iss.open > 0 { s.iss.page.scroll_by(dy) } else { s.iss.list.scroll_by(dy) }
+}
+
+fn State.press_issue(mut s: State, ch: u32, prefix: u32) -> Do {
+    let reading = s.iss.open > 0
+    if ch == 'j' || ch == 'k' {
+        let down = ch == 'j'
+        if reading { s.wheel(if down { 60.0 } else { -60.0 }) } else { s.move_issue(down, 1) }
+        return .Nothing
+    }
+    if ch == 'G' || (ch == 'g' && prefix == 'g') {
+        if reading { s.wheel(if ch == 'G' { 1.0e7 } else { -1.0e7 }) } else { s.move_issue(ch == 'G', s.iss.rows.len()) }
+        return .Nothing
+    }
+    if ch == 'g' { s.prefix = ch; return .Nothing }
+    if ch == '}' || ch == '{' { s.filter = ""; s.move_project(ch == '}'); return .Nothing }
+    if ch == '/' { s.iss.open = 0; s.mode = .Filter; return .Nothing }
+    if ch >= '1' && ch <= '4' { s.iss.open = 0; s.iss.view = (ch - '1').to_u64(); s.iss.refilter(0); return .Nothing }
+    if ch == 'R' { s.iss.want_sync = true; s.iss.want_thread = reading; return .Nothing }
+    if ch == 'q' { return .Hide }
+    if ch == 'Q' { return .Quit }
+    if ch == 'h' { s.iss.open = 0; return .Nothing }
+    if (ch == 'n' || ch == 'N') && reading {
+        s.move_issue(ch == 'n', 1)
+        if s.iss.cursor < s.iss.rows.len() { s.iss.open = s.iss.index.issues[s.iss.rows[s.iss.cursor]].n }
+        return .Nothing
+    }
+    let .Some(i) = s.iss.current() else { return .Nothing }
+    let url = "https://${s.iss.repo}/${if s.iss.pulls { "pull" } else { "issues" }}/${i.n}"
+    if (ch == 'o' || ch == 'l') && !reading { s.read(i.n) }
+    if ch == 'd' && s.iss.pulls { s.open_diff(i.n); return .Nothing }
+    if ch == 'r' && s.iss.pulls { return s.ask_review(i) }
+    if ch == 'b' { return .Browse(url) }
+    if ch == 'y' { s.note = "Copied $url"; return .Copy(url) }
+    if ch == 't' || ch == 'a' { s.iss.want = ""; s.iss.at = 0; s.mode = .Choose { people: ch == 'a' } }
+    if ch == 'w' && s.iss.pulls {
+        let .Some(t) = s.selected() else { return .Nothing }
+        // A fork's branch may well be called `main` too.
+        let branch = if i.pull.fork { "pr-${i.n}" } else { i.pull.head.clone() }
+        for o in s.trees {
+            if o.root == t.root && o.branch == branch { s.show_tab(0); s.go_project(o.path.clone()); return .Nothing }
+        }
+        s.mode = .Confirm { question: "Check out #${i.n} as worktree $branch?", job: ["checkout", t.root.clone(), "${i.n}", branch.clone(), if i.pull.fork { "fork" } else { "" }] }
+        return .Nothing
+    }
+    if ch == 'x' && i.pull.merged { s.note = "#${i.n} is merged already"; return .Nothing }
+    if ch == 'w' { s.branch = slug(i); s.mode = .NewBranch }
+    if ch == 'x' {
+        let job = if i.closed { "reopen" } else { "close" }
+        s.mode = .Confirm { question: "${if i.closed { "Reopen" } else { "Close" }} #${i.n} on GitHub?", job: [s.iss.job(job), s.iss.repo.clone(), "${i.n}"] }
+    }
+    if ch == 'c' {
+        let (_, owner, name) = parts(s.iss.repo)
+        return .AskPr(PrAsk {
+            job: [s.iss.job("comment"), s.iss.repo.clone(), "${i.n}"], title: "", head: "Comment on $owner/$name #${i.n}"
+            info: "Posted as ${s.iss.index.me}. Markdown and @mentions work."
+        })
+    }
+    .Nothing
+}
+
+fn State.escape_issue(mut s: State) -> Do {
+    if !(s.mode is .Normal) {
+        if s.mode is .Filter { s.iss.filter = ""; s.iss.refilter(0) }
+        s.mode = .Normal
+    } else if s.iss.open > 0 { s.iss.open = 0
+    } else if !s.iss.filter.is_empty() { s.iss.filter = ""; s.iss.refilter(0)
+    } else { return .Hide }
+    .Nothing
+}
+
+/// What the picker offers for what is typed: name, color and whether the issue has it. The ones
+/// it has come first, but only when the picker opens with nothing typed.
+pub fn Issues.offers(x: Issues, people: bool) -> Vec<(str, str, bool)> {
+    let on: Vec<(str, str, bool)> = []
+    let off: Vec<(str, str, bool)> = []
+    let .Some(i) = x.current() else { return on }
+    let want = std.text.ascii_lower_str(x.want)
+    let all: Vec<Label> = if people { [Label { name: p.clone() } for p in x.choices.people] } else { x.choices.labels.clone() }
+    for l in all {
+        if !std.text.ascii_lower_str(l.name).contains(want) { continue }
+        let has = if people { i.people.contains(l.name) } else { i.labels.any({ o => o.name == l.name }) }
+        if has { on.push((l.name.clone(), l.color.clone(), true)) } else { off.push((l.name.clone(), l.color.clone(), false)) }
+    }
+    on.append_move(move off)
+    on
+}
+
+fn State.toggle_choice(mut s: State) {
+    let .Choose { people } = s.mode else { return }
+    let offers = s.iss.offers(people)
+    if s.iss.at < offers.len() { s.toggle(offers[s.iss.at].0.clone()) }
+}
+
+/// Adds or removes a label or person: here at once, on GitHub right after.
+pub fn State.toggle(mut s: State, name: str) {
+    let .Choose { people } = s.mode else { return }
+    let .Some(i) = s.iss.current() else { return }
+    let has = if people { i.people.contains(name) } else { i.labels.any({ l => l.name == name }) }
+    let color = ""
+    for l in s.iss.choices.labels { if l.name == name { color = l.color.clone() } }
+    let next = i.clone()
+    if people && has { next.people = [p.clone() for p in i.people if p != name]
+    } else if people { next.people.push(name.clone())
+    } else if has { next.labels = [l.clone() for l in i.labels if l.name != name]
+    } else { next.labels.push(Label { name: name.clone(), color: color.clone() }) }
+    for at in 0..s.iss.index.issues.len() { if s.iss.index.issues[at].n == i.n { s.iss.index.issues[at] = next.clone() } }
+    let job = if people { if has { "unassign" } else { "assign" } } else if has { "unlabel" } else { "label" }
+    s.iss.queue.push([s.iss.job(job), s.iss.repo.clone(), "${i.n}", name.clone()])
+    // The toggled row moves to or from the top; keep Enter on it so a second press undoes it.
+    let offers = s.iss.offers(people)
+    for at in 0..offers.len() { if offers[at].0 == name { s.iss.at = at } }
+}
+
+pub fn State.next_choice(mut s: State, down: bool) {
+    if s.mode is .Settings { if down { if s.set_at + 1 < s.settings_rows().len() { s.set_at += 1 } } else if s.set_at > 0 { s.set_at -= 1 }; return }
+    let n = if s.mode is .Choose { people } { s.iss.offers(people).len() } else { s.projects(s.iss.want).len() }
+    if down { if s.iss.at + 1 < n { s.iss.at += 1 } } else if s.iss.at > 0 { s.iss.at -= 1 }
+}
+
+/// The next web job to start, if the last one is done: changes first, then news.
+pub fn Issues.next_job(mut x: Issues) -> Option<Vec<str>> {
+    if !x.busy.is_empty() { return .None }
+    let job: Vec<str> = []
+    if !x.queue.is_empty() { job = x.queue.remove(0) ?? []
+    } else if x.want_sync && !x.repo.is_empty() { x.want_sync = false; job = [x.job("issues"), x.repo.clone()]
+    } else if x.want_choices && !x.repo.is_empty() { x.want_choices = false; job = [x.job("choices"), x.repo.clone()]
+    } else { return .None }
+    x.busy = plain(job[0])
+    .Some(move job)
+}
+
+/// An address out of an issue that is safe to hand to macOS, which would also open files and apps.
+pub fn safe_url(url: str) -> str {
+    if url.starts_with("https://") || url.starts_with("http://") { return url.clone() }
+    if url.starts_with("/") && !url.starts_with("//") { return "https://github.com$url" }
+    ""
+}
+
+/// The people whose avatars are on screen, with where to get them.
+pub fn State.faces(s: State) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if !s.issues { return out }
+    if s.diff.on {
+        let at = s.diff.list.shown()
+        for r in at.first..std.num.min<u64>(at.end, s.diff.rows.len()) {
+            let row = s.diff.rows[r]
+            if row.note == 0 || s.diff.notes[row.note - 1].post == 0 { continue }
+            let c = s.diff.talk[s.diff.notes[row.note - 1].post - 1]
+            out.push((c.author.clone(), c.face.clone()))
+        }
+        return out
+    }
+    if s.iss.open == 0 {
+        let at = s.iss.list.shown()
+        for r in at.first..std.num.min<u64>(at.end, s.iss.rows.len()) {
+            let i = s.iss.index.issues[s.iss.rows[r]]
+            out.push((i.author.clone(), i.face.clone()))
+        }
+        return out
+    }
+    let at = s.iss.page.shown()
+    for l in at.first..std.num.min<u64>(at.end, s.iss.lines.len()) {
+        let post = s.iss.lines[l].post
+        if post == 1 { if s.iss.current() is .Some(i) { out.push((i.author.clone(), i.face.clone())) }
+        } else if post > 1 && post - 2 < s.iss.thread.comments.len() {
+            let c = s.iss.thread.comments[post - 2]
+            out.push((c.author.clone(), c.face.clone()))
+        }
+    }
+    out
+}

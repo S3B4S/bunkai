@@ -1,0 +1,131 @@
+namespace bunkai
+
+priv fn pull(n: u64, p: Pull) -> Issue { Issue { n, title: "PR $n", author: "ann", updated: n, pull: p.clone() } }
+
+priv fn on_pulls() -> State {
+    let s = loaded()
+    for t in mut s.trees { t.repo = "github.com/o/${t.project}" }
+    s.show_tab(2)
+    s.iss.resize(650.0, 480.0)
+    let index = Index { me: "me", issues: [
+        pull(4, Pull { head: "two", base: "main", checks: "FAILURE", review: "CHANGES_REQUESTED" }),
+        pull(3, Pull { head: "main", base: "main", fork: true, asked: ["me", "core"], checks: "SUCCESS", review: "APPROVED" }),
+        pull(2, Pull { head: "feat/x", base: "main", draft: true }),
+    ] }
+    s.iss.switch("github.com/o/a", move index, Choices {})
+    s
+}
+
+test "PRs: views, words to search for, and their own web page" {
+    let s = on_pulls()
+    assert s.tab() == 2 && s.iss.count(0) == 3
+    let _ = s.press('2')
+    assert s.iss.rows.len() == 1 && s.iss.current() is .Some(i) && i.n == 3
+    assert s.press('b') is .Browse(url) && url == "https://github.com/o/a/pull/3"
+    let _ = s.press('1')
+    for (word, n) in [("failing", 4u64), ("approved", 3u64), ("draft", 2u64), ("feat/x", 2u64)] {
+        let _ = s.press('/')
+        s.input(word)
+        assert s.iss.rows.len() == 1 && s.iss.current() is .Some(i) && i.n == n
+        let _ = s.escape()
+    }
+}
+
+test "PRs: actions carry their kind, and the two tabs keep their own place and changes" {
+    let s = on_pulls()
+    assert s.press('c') is .AskPr(p) && p.job[0] == "pr-comment" && is_web(p.job[0])
+    let _ = s.press('x')
+    assert s.press('y') is .Job(j) && j[0] == "pr-close"
+    s.show_tab(1)
+    assert !s.iss.pulls && s.iss.open == 0 && s.iss.rows.is_empty()
+    // Sent from a dialog that was open while the tab changed.
+    s.send(["pr-comment", "github.com/o/a", "4", "hi"])
+    s.send(["comment", "github.com/o/a", "1", "hi"])
+    assert s.iss.queue.len() == 1 && s.parked.queue.len() == 1
+    s.show_tab(2)
+    assert s.iss.next_job() is .Some(j) && j[0] == "pr-comment" && s.iss.rows.len() == 3
+    s.iss.index.issues[0].closed = true
+    s.iss.index.issues[0].pull.merged = true
+    assert s.press('x') is .Nothing && s.mode is .Normal && s.note.contains("merged")
+}
+
+test "PRs: w goes to the worktree that has the branch, or asks to make one; a fork's main is not ours" {
+    let s = on_pulls()
+    let _ = s.press('w')
+    assert s.tab() == 0 && s.selected() is .Some(t) && t.path == "/a/two"
+    s = on_pulls()
+    s.trees[0].branch = "main"
+    s.read(3)
+    let _ = s.press('w')
+    assert s.press('y') is .Job(j) && std.text.join(j, " ") == "checkout /a 3 pr-3 fork" && s.going == "/a-pr-3"
+    s.read(2)
+    let _ = s.press('w')
+    assert s.press('y') is .Job(j) && std.text.join(j, " ") == "checkout /a 2 feat/x "
+}
+
+test "real git: a PR's branch becomes a worktree, from the project and from a fork" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bunkai")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = sh(tmp.path(), "pwd -P")?
+        let _ = sh(dir, "git init -q --bare hub && git init -qb main app && cd app && git config user.email a@b.c && git config user.name a && git commit -qm one --allow-empty && git remote add origin ../hub && git push -q origin main && git checkout -qb feat/x && git commit -qm two --allow-empty && git push -q origin feat/x && git commit -qm three --allow-empty && git push -q origin HEAD:refs/pull/9/head && git checkout -q main && git branch -qD feat/x && git update-ref -d refs/remotes/origin/feat/x")?
+        let app = "$dir/app"
+        assert checkout(app, "8", "feat/x", false) == "Created $dir/app-feat-x"
+        assert sh("$dir/app-feat-x", "git log -1 --format=%s && git rev-parse --abbrev-ref @{u}")? == "two\norigin/feat/x"
+        assert checkout(app, "9", "pr-9", true) == "Created $dir/app-pr-9"
+        assert sh("$dir/app-pr-9", "git log -1 --format=%s")? == "three"
+        assert sh(app, "git log -1 --format=%s main")? == "one"
+        assert checkout(app, "7", "gone", false).starts_with("Could not fetch #7")
+        assert checkout(app, "7", "--force", false).contains("not a valid")
+    }
+}
+
+priv const FAKE_PR: str = "#!/bin/sh\nd=$$(dirname \"$$0\")\nprintf '%s|' \"$$@\" >>\"$$d/calls\"; echo >>\"$$d/calls\"\ncase \"$$*\" in\n*graphql*'pullRequest(number'*) cat \"$$d/thread\";;\n*graphql*states:OPEN,order*) cat \"$$d/full\";;\n*graphql*after=c1*) cat \"$$d/late\";;\n*graphql*) cat \"$$d/news\";;\nesac\n"
+
+test "fetching PRs: checks refresh, old pages are left alone, and reviews keep their place" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bunkai")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = sh(tmp.path(), "pwd -P")?
+        std.sys.Fs.write("$dir/gh", std.bytes.of_str(FAKE_PR))?
+        let _ = sh(dir, "chmod +x gh")?
+        let open = pull(2, Pull { head: "x", checks: "PENDING" })
+        let one = std.json.encode(open)
+        let green = std.json.encode(pull(2, Pull { head: "x", checks: "SUCCESS" }))
+        let old = std.json.encode(Issue { closed: true, ..pull(1, Pull { merged: true }) })
+        std.sys.Fs.write("$dir/full", std.bytes.of_str("{\"me\":\"me\",\"total\":1,\"next\":\"\",\"newest\":\"T20\",\"found\":[{\"issue\":$one,\"body\":\"b\"}]}"))?
+        std.sys.Fs.write("$dir/news", std.bytes.of_str("{\"me\":\"me\",\"total\":1,\"next\":\"c1\",\"newest\":\"T15\",\"oldest\":\"T10\",\"found\":[{\"issue\":$green,\"body\":\"b\"},{\"issue\":$old,\"body\":\"o\"}]}"))?
+        std.sys.Fs.write("$dir/late", std.bytes.of_str("broken"))?
+        std.sys.Fs.write("$dir/thread", std.bytes.of_str("{\"issue\":$green,\"body\":\"b\",\"next\":\"\",\"comments\":[{\"author\":\"c\",\"created\":15,\"body\":\"between\"}],\"reviews\":[{\"author\":\"a\",\"created\":10,\"start\":10,\"body\":\"why\",\"what\":\"on f:1\"},{\"author\":\"b\",\"created\":30,\"start\":10,\"body\":\"because\",\"what\":\"on f:1\"},{\"author\":\"d\",\"created\":12,\"body\":\"\",\"what\":\"approved\"}],\"detail\":{\"conflicts\":true,\"added\":1,\"deleted\":2,\"files\":3,\"checks\":[{\"name\":\"ci\",\"state\":\"bad\"}]}}"))?
+        let gh = "$dir/gh"
+        let c = "$dir/cache"
+        let repo = "github.com/o/r"
+        assert !web(gh, c, ["pr-issues", repo.clone()], 100).failed
+        assert read_index("$c/pulls").issues[0].pull.checks == "PENDING" && read_index(c).issues.is_empty()
+        // Nothing changed since, by GitHub's count, but the checks are done.
+        let r = web(gh, c, ["pr-issues", repo.clone()], 100)
+        assert !r.failed && r.pulls && read_index("$c/pulls").issues.len() == 1
+        assert read_index("$c/pulls").issues[0].pull.checks == "SUCCESS" && read_index("$c/pulls").since == "T20"
+
+        assert !web(gh, c, ["pr-thread", repo.clone(), "2"], 100).failed
+        let t = read_thread("$c/pulls", 2)
+        assert std.text.join([x.author.clone() for x in t.comments], "") == "abdc" && t.detail.conflicts
+        let _ = web(gh, c, ["pr-close", repo.clone(), "2"], 100)
+        let _ = web(gh, c, ["pr-label", repo.clone(), "2", "x"], 100)
+        let calls = sh(dir, "cat calls")?
+        assert calls.contains("\npr|close|2|--repo=github.com/o/r|") && calls.contains("\npr|edit|2|--repo=github.com/o/r|--add-label=\"x\"|")
+    }
+}
+
+test "issues stored before there were PRs still load, and an opened PR draws" {
+    let old = std.json.decode<Issue>("{\"n\":1,\"title\":\"t\"}")?
+    assert old.pull.head.is_empty()
+    let s = on_pulls()
+    let w = ui.Scene.open<Msg>(512, 1160.0, 700.0)
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    s.read(4)
+    s.iss.set_thread(Thread { n: 4, loaded: true, detail: Detail { conflicts: true, checks: [Check { name: "ci", state: "bad", url: "https://c.i" }] }, comments: [Comment { author: "bob", body: "", what: "approved" }] })
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    assert s.iss.lines.any({ l => l.bullet == "✗" && l.spans[0].url == "https://c.i" })
+}

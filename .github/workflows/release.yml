@@ -1,0 +1,46 @@
+# Pushing a tag such as v0.1.0 builds Bunkai.app and publishes it as a GitHub release.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-26 # Apple Silicon
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Check that the tag matches the version in app/package.blood
+        run: |
+          grep -qF "version: \"${GITHUB_REF_NAME#v}\"" app/package.blood
+
+      # Installs the compiler that workspace.blood pins.
+      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.25
+
+      - run: blood pkg fetch
+
+      - run: blood check
+
+      - run: blood test
+
+      - run: ./make-app.sh
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          NOTES: |
+            Needs a Mac with Apple Silicon and macOS 15 or later.
+
+            Unzip it and move Bunkai to Applications. The app is not notarized, so macOS blocks it the first time: open it once, then choose **Open Anyway** in System Settings > Privacy & Security.
+        run: |
+          zip="Bunkai-$GITHUB_REF_NAME-macos-arm64.zip"
+          ditto -c -k --keepParent Bunkai.app "$zip"
+          gh release create "$GITHUB_REF_NAME" "$zip" --verify-tag --title "Bunkai $GITHUB_REF_NAME" --notes "$NOTES" --generate-notes

@@ -1,0 +1,474 @@
+namespace bunkai
+
+priv fn sample(project: str, branch: str) -> Tree {
+    Tree { project: project.clone(), root: "/$project", path: "/$project/$branch", branch: branch.clone(), base: "main" }
+}
+
+priv fn loaded() -> State {
+    State { trees: [sample("a", "one"), sample("a", "two"), sample("b", "three"), sample("b", "four")] }
+}
+
+test "worktree list: main first, prunable, detached, bare and submodules" {
+    let ts = parse_worktrees("worktree /s/app\nHEAD 1\nbranch refs/heads/main\n\nworktree /s/app-x\nHEAD 2\nbranch refs/heads/feat/x\nprunable gone\n\nworktree /s/d\nHEAD 3\ndetached\n")
+    assert ts.len() == 3 && ts[0].is_main && !ts[1].is_main
+    assert ts[1].branch == "feat/x" && ts[1].missing && ts[1].project == "app"
+    assert ts[2].branch == ""
+    let bare = parse_worktrees("worktree /s/app/.bare\nbare\n\nworktree /s/app/main\nHEAD 1\nbranch refs/heads/main\n")
+    assert bare.len() == 1 && bare[0].project == "app" && bare[0].root == "/s/app/.bare" && !bare[0].is_main
+    assert parse_worktrees("worktree /s/app/.git/modules/m\nHEAD 1\ndetached\n").is_empty()
+}
+
+test "base branch prefers the remote default and falls back to local main" {
+    let r = parse_refs("refs/heads/main\t\t\nrefs/heads/old\t[gone]\t\nrefs/remotes/origin/HEAD\t\trefs/remotes/origin/main\nrefs/remotes/origin/main\t\t\n")
+    assert r.base == "origin/main" && r.gone.len() == 1 && r.gone[0] == "old"
+    assert parse_refs("refs/heads/main\t\t\n").base == "main"
+    assert parse_refs("refs/heads/dev\t\t\n").base == ""
+}
+
+test "new worktrees go beside the project, or inside a bare layout" {
+    assert new_path("/s/app", "feat/x") == "/s/app-feat-x"
+    assert new_path("/s/app/.bare", "feat/x") == "/s/app/feat-x"
+}
+
+test "config: tilde roots, terminal and defaults" {
+    let c = parse_config("root ~/src\nroot /work\nterminal Ghostty\n", "/h")
+    assert c.roots.len() == 2 && c.roots[0] == "/h/src" && c.roots[1] == "/work" && c.terminal == "Ghostty"
+    assert parse_config("", "/h").roots[0] == "/h/code"
+}
+
+test "vim motions" {
+    let s = loaded()
+    let _ = s.press('j')
+    assert s.cursor == 1
+    let _ = s.press('}')
+    assert s.cursor == 2
+    let _ = s.press('G')
+    assert s.cursor == 3
+    let _ = s.press('j')
+    assert s.cursor == 3
+    let _ = s.press('{')
+    assert s.cursor == 2
+    let _ = s.press('{')
+    assert s.cursor == 0
+    let _ = s.press('G')
+    let _ = s.press('g')
+    assert s.cursor == 3
+    let _ = s.press('g')
+    assert s.cursor == 0
+}
+
+test "dd asks first, only y runs it, and the main worktree is protected" {
+    let s = loaded()
+    let _ = s.press('d')
+    let _ = s.press('j')
+    let _ = s.press('d')
+    assert s.mode is .Normal
+    let _ = s.press('d')
+    assert s.mode is .Confirm { .. }
+    assert s.press('n') is .Nothing && s.mode is .Normal
+    let _ = s.press('d')
+    let _ = s.press('d')
+    let go = s.press('y')
+    assert go is .Job(j) && j[0] == "remove" && j[2] == "/a/two"
+    s.trees[1].is_main = true
+    let _ = s.press('d')
+    let _ = s.press('d')
+    assert s.mode is .Normal
+}
+
+test "filter matches state words, and a new report keeps the cursor on its worktree" {
+    let s = loaded()
+    s.trees[2].behind = 3
+    s.trees[2].conflicts.push("f")
+    s.filter = "Conflict"
+    assert s.rows().len() == 1 && s.selected() is .Some(t) && t.branch == "three"
+    s.filter = ""
+    s.cursor = 3
+    let fresh: Vec<Tree> = [sample("b", "four"), sample("b", "three")]
+    s.take_report(std.json.encode(Report { message: "", trees: move fresh }))
+    assert s.cursor == 0
+    s.take_report("")
+    assert s.trees.len() == 2 && !s.note.is_empty()
+}
+
+priv fn test_on(mut s: State, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match m {
+        .Key { ch } => { let _ = s.press(ch) }
+        .Enter => { let _ = s.enter() }
+        .Escape => { let _ = s.escape() }
+        .Input { text } => s.input(text)
+        .Act { ch } => { let _ = s.act(ch) }
+        .Pick { path } => s.select_path(path)
+        .Wheel { dy } => s.wheel(dy)
+        .Find => s.find_project()
+        .Settings => s.open_settings(parse_config("", "/Users/ann"))
+        .Setting { at } => { s.set_at = at; let _ = s.choose_setting() }
+        .DropRoot { at } => { if s.drop_root(at) is .Save(t, r) { let _ = s.saved(t, r) } }
+        .Tab { at } => s.show_tab(at)
+        .Made => s.open_made()
+        .Draft { at } => { if s.edit_note(at) is .AskPr(p) { s.note = p.head.clone() } }
+        .Unfold { topic } => s.diff.unfold(topic)
+        .Point { x, y, go, drag } => { s.point(x, y, go, drag) }
+        .Release => { s.diff.drag = false }
+        .Leave => s.leave_diff()
+        .Back => s.diff.travel(true)
+        .Ahead => s.diff.travel(false)
+        .Hit { at } => { s.diff.open_hit(at) }
+        .WheelHits { dy } => { let _ = s.diff.found.scroll_by(dy) }
+        .File { at } => s.diff.open_at(at)
+        .Commit { at } => s.diff.pick_commit(at)
+        .WheelCommits { dy } => { let _ = s.diff.picks.scroll_by(dy) }
+        .WheelFiles { dy } => { let _ = s.diff.names.scroll_by(dy) }
+        .View { down } => s.browse(down)
+        .Next { down } => s.next_choice(down)
+        .Read { n } => s.read(n)
+        .Web { pulls } => if s.web(pulls) is .Browse(url) { s.note = url.clone() }
+        _ => ()
+    }
+    focus_input(s, mut cmds)
+    move cmds
+}
+
+test "keys reach the list, and typing after / reaches the filter instead" {
+    let s = loaded()
+    let w = ui.Scene.open<Msg>(256, 1160.0, 700.0)
+    let shell = ui.FakeShell {}
+    let keys: Vec<ui.Input> = [
+        .Key { key: .Char { ch: 'j' } }, .Key { key: .Char { ch: 'G' }, mods: ui.Mods { shift: true } },
+        .Key { key: .Char { ch: '/' } }, .Commit { text: "j" }, .Commit { text: "k" },
+        .Key { key: .Backspace }, .Key { key: .Backspace }, .Commit { text: "three" }, .Key { key: .Enter }, .Key { key: .Char { ch: 'k' } },
+    ]
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    for i in 0..keys.len() {
+        w.input_with(mut s, keys[i].clone(), draw, test_on)
+        let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+        if i == 1 { assert s.cursor == 3 }
+        if i == 2 { assert s.mode is .Filter }
+        if i == 4 { assert s.filter == "jk" }
+    }
+    assert s.filter == "three" && s.mode is .Normal && s.rows().len() == 1
+}
+
+/// Runs a shell script in `dir`; the setup below is much shorter in shell than as git calls.
+priv fn sh(dir: str, script: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let c = std.sys.command("/bin/sh")
+    c.args = ["-ec", "cd \"$1\"; export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t GIT_CONFIG_GLOBAL=/dev/null; ${script}", "sh", dir.clone()]
+    let o = std.sys.run_batch([c], 1)?
+    assert o[0].status is .Code(0)
+    o[0].stdout.trim()
+}
+
+test "real git: verdicts, rebase, rollback, add and remove" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bunkai")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = sh(tmp.path(), "pwd -P")?
+        let _ = sh(dir, "git init -qb main app; cd app; git config user.name t; git config user.email t@t; git config commit.gpgsign false; echo 1 >f; git add .; git commit -qm one; for b in clash easy gone; do git worktree add -qb $$b ../$$b; done; cd ../clash; echo 2 >f; git commit -qam clash; cd ../easy; echo 1 >g; git add .; git commit -qm easy; cd ../app; echo 3 >f; git commit -qam three; rm -rf ../gone")?
+        let c = Config { roots: [dir.clone()], terminal: "" }
+        let ts = scan(c)?
+        assert ts.len() == 4
+        for t in ts {
+            if t.branch == "main" { assert t.verdict() == "current" && t.stale == "" }
+            if t.branch == "clash" { assert t.verdict() == "conflicts" && t.conflicts[0] == "f" }
+            if t.branch == "easy" { assert t.verdict() == "easy rebase" && t.ahead == 1 && t.behind == 1 }
+            if t.branch == "gone" { assert t.missing && t.stale == "folder is gone" }
+        }
+        let app = "$dir/app"
+        let before = sh("$dir/clash", "git rev-parse HEAD")?
+        assert rebase("$dir/clash", "main", "") == "Rebase hit conflicts and was rolled back"
+        assert sh("$dir/clash", "git rev-parse HEAD; git status --porcelain; git symbolic-ref --short HEAD")? == "$before\nclash"
+        assert rebase("$dir/easy", "main", "") == "Rebased onto main"
+
+        // A rebase the user is in the middle of must survive.
+        let _ = sh("$dir/clash", "git rebase main || true")?
+        assert rebase("$dir/clash", "main", "").contains("nothing changed")
+        let _ = sh("$dir/clash", "test -d \"$$(git rev-parse --git-path rebase-merge)\"; git rebase --abort")?
+
+        assert add(app, "feat/new", "main") == "Created $dir/app-feat-new"
+        assert add(app, "-bad", "main").contains("not a valid branch")
+        let _ = sh("$dir/easy", "echo unsaved >h")?
+        assert run_git(app, ["worktree", "remove", "$dir/easy"]) is .Err(_)
+        assert run_git(app, ["worktree", "remove", "$dir/gone"]) is .Ok(_)
+        assert scan(c)?.len() == 4
+    }
+}
+
+test "r with local changes lists them and stashes only after y" {
+    let s = loaded()
+    s.trees[0].behind = 1
+    let _ = s.press('r')
+    assert !s.asks_stash()
+    let _ = s.press('n')
+    s.trees[0].local = local_changes(" M src/a\n?? new\nA  b\n")
+    assert s.trees[0].local.len() == 2 && s.trees[0].local[0] == "src/a"
+    let _ = s.press('r')
+    assert s.asks_stash()
+    let go = s.press('y')
+    assert go is .Job(j) && j[0] == "rebase" && j[3] == "stash"
+    let _ = s.press('r')
+    let pop = s.press('p')
+    assert pop is .Job(j) && j[0] == "rebase" && j[3] == "pop"
+    let _ = s.press('d')
+    let _ = s.press('d')
+    assert s.press('p') is .Nothing
+}
+
+test "real git: rebasing over local changes keeps them recoverable" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bunkai")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = sh(tmp.path(), "pwd -P")?
+        let _ = sh(dir, "git init -qb main app; cd app; git config user.name t; git config user.email t@t; git config commit.gpgsign false; echo 1 >f; echo 1 >k; git add .; git commit -qm one; for b in clash easy; do git worktree add -qb $$b ../$$b; done; cd ../clash; echo 2 >f; git commit -qam clash; cd ../app; echo 3 >f; git commit -qam three; echo old >k; git stash -q; for b in clash easy; do echo local >../$$b/k; echo n >../$$b/untracked; done; cd ../clash; git add k")?
+        let state = "git rev-parse HEAD; git status --porcelain; cat k; git stash list | wc -l | tr -d ' '"
+        let clash = "$dir/clash"
+        let easy = "$dir/easy"
+
+        let before = sh(easy, state)?
+        assert rebase(easy, "main", "").contains("nothing changed")
+        assert sh(easy, state)? == before
+
+        // Conflicting commits: rolled back, and the staged change is back and still staged.
+        let clash_before = sh(clash, state)?
+        assert rebase(clash, "main", "stash") == "Local changes restored. Rebase hit conflicts and was rolled back"
+        assert sh(clash, state)? == clash_before
+
+        // Success: set aside, untracked file untouched, and the stash gives the change back.
+        assert rebase(easy, "main", "stash").starts_with("Rebased onto main. Local changes are in the stash")
+        assert sh(easy, "cat f k untracked; git stash list | wc -l | tr -d ' '")? == "3\n1\nn\n2"
+        assert sh(easy, "git stash pop -q; cat k")? == "local"
+    }
+}
+
+test "real git: stash and pop around a rebase" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bunkai")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = sh(tmp.path(), "pwd -P")?
+        let _ = sh(dir, "git init -qb main app; cd app; git config user.name t; git config user.email t@t; git config commit.gpgsign false; echo 1 >f; echo 1 >k; git add .; git commit -qm one; for b in fits fights stuck; do git worktree add -qb $$b ../$$b; done; cd ../stuck; echo 2 >f; git commit -qam stuck; cd ../app; echo 3 >f; git commit -qam three; echo local >../fits/k; echo local >../fights/f; echo local >../stuck/k; cd ../fits; git add k")?
+        let left = "cat f k; git status --porcelain; git stash list | wc -l | tr -d ' '"
+
+        let fits = "$dir/fits"
+        assert rebase(fits, "main", "pop") == "Rebased onto main, local changes are back"
+        assert sh(fits, left)? == "3\nlocal\nM  k\n0"
+
+        let stuck = "$dir/stuck"
+        assert rebase(stuck, "main", "pop") == "Local changes restored. Rebase hit conflicts and was rolled back"
+        assert sh(stuck, left)? == "2\nlocal\n M k\n0"
+
+        // The change no longer fits: a clean rebased worktree, and the change safe in the stash.
+        let fights = "$dir/fights"
+        assert rebase(fights, "main", "pop").contains("still in the stash")
+        assert sh(fights, left)? == "3\n1\n1"
+        assert sh(fights, "git show stash@{0}:f")? == "local"
+
+        // An edit made while the rebase ran is never reset away.
+        let _ = sh(fights, "echo newer >k")?
+        assert !restore(fights, stash_top(fights))
+        assert sh(fights, "cat k; git stash list | wc -l | tr -d ' '")? == "newer\n1"
+    }
+}
+
+test "the project with the latest activity in any worktree comes first" {
+    let ts: Vec<Tree> = [sample("a", "main"), sample("a", "x"), sample("b", "main"), sample("b", "y"), sample("c", "main")]
+    ts[0].active = 5
+    ts[2].active = 1
+    ts[3].active = 9
+    recent_first(mut ts)
+    assert std.text.join([ts[0].path.clone(), ts[1].path.clone(), ts[2].path.clone(), ts[3].path.clone(), ts[4].path.clone()], " ") == "/b/main /b/y /a/main /a/x /c/main"
+}
+
+test "real git: working in a project moves it to the top, scanning does not" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bunkai")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = sh(tmp.path(), "pwd -P")?
+        let _ = sh(dir, "for r in a b; do git init -qb main $$r; cd $$r; echo 1 >f; git add .; git commit -qm one; touch -t 202001010000 .git/index .git/logs/HEAD; cd ..; done; cd a; echo 2 >f; git commit -qam two")?
+        let c = Config { roots: [dir.clone()], terminal: "" }
+        assert scan(c)?[0].project == "a"
+        let _ = sh("$dir/a", "touch -t 202101010000 .git/index .git/logs/HEAD; echo 3 >../b/f")?
+        assert scan(c)?[0].project == "a"
+        assert scan(c)?[0].project == "a"
+        let _ = sh("$dir/b", "git add f")?
+        assert scan(c)?[0].project == "b"
+    }
+}
+
+test "views filter by state, and clicking an action never confirms a question" {
+    let s = loaded()
+    s.trees[3].stale = "old"
+    let _ = s.press('4')
+    assert s.rows().len() == 1 && s.selected() is .Some(t) && t.branch == "four"
+    let _ = s.press('1')
+    assert s.rows().len() == 4
+    let _ = s.act('d')
+    assert s.mode is .Confirm { .. }
+    assert s.act('y') is .Copy(_) && s.mode is .Normal
+}
+
+test "the whole row, the search box and the buttons are clickable" {
+    let s = loaded()
+    let w = ui.Scene.open<Msg>(256, 1160.0, 700.0)
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    // Third line of the list (heading, one, two), far from its text.
+    let y = TITLE_H + 1.0 + GAP + SEARCH_H + GAP + 2.5 * ROW_H
+    for at in [(SIDE_W + 300.0, y), (SIDE_W + 300.0, TITLE_H + 1.0 + GAP + 18.0)] {
+        w.input_with(mut s, .Down { x: at.0, y: at.1 }, draw, test_on)
+        w.input_with(mut s, .Up { x: at.0, y: at.1 }, draw, test_on)
+        let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+        if s.mode is .Normal { assert s.cursor == 1 }
+    }
+    assert s.mode is .Filter
+}
+
+test "V selects a range that motions extend, and d removes it without main worktrees" {
+    let s = loaded()
+    s.trees[2].is_main = true
+    let _ = s.press('j')
+    let _ = s.press('V')
+    let _ = s.press('j')
+    let _ = s.press('j')
+    assert s.picked().len() == 3
+    assert s.press('r') is .Nothing && s.mode is .Normal
+    assert s.enter() is .Nothing
+    let _ = s.press('d')
+    assert s.mode is .Confirm { .. }
+    let _ = s.press('n')
+    assert s.picked().len() == 3
+    let _ = s.press('d')
+    let go = s.press('y')
+    assert go is .Job(j) && std.text.join(j, " ") == "remove /a /a/two /b /b/four"
+    assert s.visual.is_empty()
+
+    // Upwards works too; Esc drops the selection before it hides the window.
+    let _ = s.press('V')
+    let _ = s.press('k')
+    assert s.picked().len() == 2
+    assert s.escape() is .Nothing && s.picked().len() == 1
+    assert s.escape() is .Hide
+}
+
+test "a selection survives a rescan and ends when its start is gone" {
+    let s = loaded()
+    let _ = s.press('V')
+    let _ = s.press('j')
+    let same: Vec<Tree> = [sample("b", "three"), sample("a", "one"), sample("a", "two")]
+    s.take_report(std.json.encode(Report { message: "", trees: move same }))
+    assert s.picked().len() == 2 && s.picked()[0].branch == "one"
+    let less: Vec<Tree> = [sample("a", "two")]
+    s.take_report(std.json.encode(Report { message: "", trees: move less }))
+    assert s.visual.is_empty()
+}
+
+test "real git: removing several keeps the one with unsaved work" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bunkai")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = sh(tmp.path(), "pwd -P")?
+        let _ = sh(dir, "for r in a b; do git init -qb main $$r; cd $$r; echo 1 >f; git add .; git commit -qm one; git worktree add -qb x ../$$r-x; git worktree add -qb y ../$$r-y; cd ..; done; echo unsaved >a-y/new")?
+        let a = "$dir/a"
+        let b = "$dir/b"
+        assert remove(["remove", a.clone(), "$dir/a-x", a.clone(), "$dir/a-y", b.clone(), "$dir/b-x"]) == "Removed 2, git refused 1 (uncommitted work or locked): a-y"
+        assert sh(dir, "ls; cat a-y/new; git -C a branch --list x")? == "a\na-y\nb\nb-y\nunsaved\n  x"
+    }
+}
+
+test "origin addresses become host/owner/name" {
+    for url in ["git@github.com:o/r.git", "ssh://git@github.com/o/r.git", "https://github.com/o/r", "https://x:y@github.com/o/r.git/\n"] {
+        assert parse_remote(url) == "github.com/o/r"
+    }
+    assert parse_remote("/src/r.git") == "" && parse_remote("../r") == "" && parse_remote("") == ""
+}
+
+test "p offers a PR only for a branch with commits, and says what is left out" {
+    let s = loaded()
+    s.trees[0].repo = "github.com/o/r"
+    s.trees[0].base = "origin/main"
+    s.trees[0].dirty = 10
+    assert s.press('p') is .Nothing && s.note == "Nothing to make a PR of yet: 10 uncommitted changes, no commits"
+    s.trees[0].ahead = 2
+    let go = s.press('p')
+    assert go is .AskPr(p) && p.title == "one" && p.head == "Create PR on o/r"
+        && p.info == "Pushes one and asks to merge its 2 commits into origin/main. Not included: 10 uncommitted changes."
+        && std.text.join(p.job, " ") == "pr /a/one one main github.com/o/r"
+    s.trees[0].branch = "main"
+    assert s.press('p') is .Nothing && s.note.contains("main itself")
+    let _ = s.press('j')
+    assert s.press('p') is .Nothing && s.note.contains("origin")
+}
+
+test "real git: a PR pushes its branch, passes the text on whole, and never forces" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bunkai")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = sh(tmp.path(), "pwd -P")?
+        // Stands in for GitHub's own program, so nothing leaves this folder.
+        let _ = sh(dir, "git init -q --bare o.git; git init -qb main app; cd app; git remote add origin ../o.git; git commit -qm one --allow-empty; git push -q origin main; git switch -qc feat/x; git commit -qm two --allow-empty; cd ..; printf '#!/bin/sh\\nprintf \"%%s|\" \"$$@\" >\"$$(dirname \"$$0\")/args\"\\necho https://pr/1\\n' >gh; chmod +x gh")?
+        let job: Vec<str> = ["pr", "$dir/app", "feat/x", "main", "github.com/o/r", "-a \"title\"", "line 1\n\n- line 2"]
+        assert create_pr("$dir/gh", job) == "Created https://pr/1"
+        assert sh(dir, "cat args")? == "pr|create|--repo=github.com/o/r|--head=feat/x|--base=main|--title=-a \"title\"|--body=line 1\n\n- line 2|"
+        assert sh(dir, "git -C o.git rev-parse feat/x")? == sh(dir, "git -C app rev-parse feat/x")?
+        assert create_pr("$dir/none", job).contains("brew install gh")
+
+        // Rewritten locally: the remote keeps its commit and no PR is made.
+        let _ = sh(dir, "rm args; cd app; git commit -q --amend -m other --allow-empty")?
+        assert create_pr("$dir/gh", job).starts_with("No PR: could not push feat/x.")
+        assert sh(dir, "git -C o.git log -1 --format=%s feat/x; ls args 2>/dev/null || echo none")? == "two\nnone"
+    }
+}
+
+test "ctrl+o and ctrl+p open the selected project's pages, not the actions on o and p" {
+    let s = loaded()
+    s.trees[0].repo = "github.com/o/r"
+    s.trees[0].ahead = 1
+    let w = ui.Scene.open<Msg>(256, 1160.0, 700.0)
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let ctrl = ui.Mods { ctrl: true }
+    w.input_with(mut s, .Key { key: .Char { ch: 'o' }, mods: ctrl }, draw, test_on)
+    assert s.note == "https://github.com/o/r"
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Key { key: .Char { ch: 'p' }, mods: ctrl }, draw, test_on)
+    assert s.note == "https://github.com/o/r/pulls"
+    // A project without a GitHub address says so.
+    let _ = s.press('G')
+    assert s.web(true) is .Nothing && s.note == "b has no origin on GitHub"
+}
+
+test "P asks before a force-push, and never offers it for main or without a difference" {
+    let s = loaded()
+    assert s.press('P') is .Nothing && s.mode is .Normal && s.note.contains("Nothing to force-push")
+    s.trees[0].remote_only = 2
+    let _ = s.press('P')
+    assert s.mode is .Confirm { question, .. } && question.contains("replaces 2 commits")
+    assert s.press('n') is .Nothing && s.mode is .Normal
+    let _ = s.press('P')
+    assert s.press('y') is .Job(j) && std.text.join(j, " ") == "push /a/one one"
+    s.trees[0].branch = "main"
+    s.trees[0].base = "origin/main"
+    let _ = s.press('P')
+    assert s.mode is .Normal && s.note.contains("never")
+}
+
+test "real git: a force-push replaces a rebased branch but never someone else's commits" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bunkai")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = sh(tmp.path(), "pwd -P")?
+        let _ = sh(dir, "git init -q --bare -b main o.git; git init -qb main app; cd app; git remote add origin ../o.git; git commit -qm one --allow-empty; git push -q origin main; git switch -qc feat/x; echo x >x; git add .; git commit -qm x; git push -q origin feat/x; git switch -q main; git commit -qm two --allow-empty; git push -q origin main; git worktree add -q ../x feat/x")?
+        let x = "$dir/x"
+        assert rebase(x, "origin/main", "").starts_with("Rebased")
+        let trees = scan(Config { roots: [dir.clone()], terminal: "" })?
+        assert trees.any({ t => t.path == x && t.remote_only == 1 && t.behind == 0 })
+        assert trees.any({ t => t.branch == "main" && t.remote_only == 0 })
+        assert force_push(x, "feat/x") == "Force-pushed feat/x"
+        assert sh(dir, "git -C o.git rev-parse feat/x")? == sh(dir, "git -C x rev-parse HEAD")?
+
+        // Someone else pushes, and this side rewrites its commit: refused before and after a fetch.
+        let _ = sh(dir, "git clone -q o.git other; cd other; git switch -q feat/x; git commit -qm theirs --allow-empty; git push -q origin feat/x; cd ../x; git commit -q --amend -m mine")?
+        assert force_push(x, "feat/x").contains("never in this worktree")
+        let _ = sh(x, "git fetch -q")?
+        assert force_push(x, "feat/x").contains("never in this worktree")
+        assert sh(dir, "git -C o.git log -1 --format=%s feat/x")? == "theirs"
+    }
+}

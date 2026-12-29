@@ -1,0 +1,549 @@
+namespace bunkai
+
+/// The window has no title bar of its own; this one holds the close/minimize/zoom buttons, whose
+/// centers sit 16 points down.
+const TITLE_H: f32 = 40.0
+const SIDE_W: f32 = 210.0
+const DETAIL_W: f32 = 280.0
+const PROP_W: f32 = 62.0
+const FOOT_H: f32 = 38.0
+const SEARCH_H: f32 = 36.0
+const ROW_H: f32 = 32.0
+const GAP: f32 = 10.0
+const KEYS: str = "jkgG/RqQloyafrdnpPVtxcwbNh"
+const LIST_KEYS: str = "{}1234"
+const CODE_KEYS: str = "abcdefghjklnopqrtvwxyzGJKNQRV0123456789$$^{}[]*/"
+const TABS_H: f32 = 32.0
+
+const TEXT: u32 = 0xf4f4f5
+const BODY: u32 = 0xd4d4d8
+const MUTED: u32 = 0x8b8b94
+const VIOLET: u32 = 0xa78bfa
+const RED: u32 = 0xf87171
+const AMBER: u32 = 0xfbbf24
+const GREEN: u32 = 0x4ade80
+const CENTER_BG: u32 = 0x111114
+const PANEL_BG: u32 = 0x1a1a1f
+const RAISED_BG: u32 = 0x25252c
+const HOVER_BG: u32 = 0x2e2e37
+const LINE: u32 = 0x2b2b32
+
+fn rgb(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
+
+fn ink(c: u32, size: f32, face: u8) -> ui.Style {
+    ui.Style { color: .Some(rgb(c)), font: ui.Font.sized(size, face) }
+}
+
+fn clip(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    let cut = s.floor_char_boundary(max - 1)
+    "${s[0..cut]}…"
+}
+
+fn verdict_rgb(t: Tree) -> u32 {
+    if t.missing || !t.error.is_empty() || !t.conflicts.is_empty() { return RED }
+    if t.behind > 0 { AMBER } else if t.base.is_empty() { MUTED } else { GREEN }
+}
+
+fn icon(mut v: ui.View<Msg>, symbol: str, c: u32) {
+    v.system_symbol("icon", symbol, 18.0, 14.0, ui.FACE_MEDIUM, .Color { color: rgb(c) })
+}
+
+fn line(mut v: ui.View<Msg>, key: str) {
+    let st = v.style(ui.Style { bg: .Some(rgb(LINE)) })
+    v.rect(key, ui.Box { h: .Fixed(1.0), style: st })
+}
+
+/// How many `row`-high lines fit in `room`, and the first to draw so that line `at` of `len` is
+/// near the middle.
+fn window_of(len: u64, at: u64, room: f32, row: f32) -> (u64, u64) {
+    let fit = std.num.max<u64>((std.num.max<f32>(room, 0.0) / row).to_u64(), 1)
+    let first = if len <= fit || at < fit / 2 { 0 } else { std.num.min<u64>(at - fit / 2, len - fit) }
+    (first, std.num.min<u64>(first + fit, len))
+}
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    let root = v.style(ui.Style { bg: .Some(rgb(CENTER_BG)) })
+    v.col("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        declare_keys(s, mut v)
+        draw_title(mut v)
+        line(mut v, "under")
+        v.row("main", ui.Box { h: .Fill }) { mut v =>
+            if s.diff.on { draw_files(s, mut v) } else { draw_sidebar(s, mut v) }
+            v.col("right", ui.Box { h: .Fill }) { mut v =>
+                v.row("top", ui.Box { h: .Fill }) { mut v =>
+                    v.col("center", ui.Box { h: .Fill, gap: GAP, pad: ui.Insets.all(GAP) }) { mut v =>
+                        if s.mode is .Settings { draw_settings(s, mut v); return }
+                        if s.diff.on { draw_diff(s, mut v); return }
+                        draw_search(s, mut v)
+                        if s.issues { draw_issues(s, mut v) } else { draw_list(s, mut v) }
+                    }
+                    if s.diff.on || s.mode is .Settings { return }
+                    if s.issues { draw_issue_side(s, mut v) } else { draw_detail(s, mut v) }
+                }
+                draw_footer(s, mut v)
+            }
+        }
+    }
+}
+
+fn declare_keys(s: State, mut v: ui.View<Msg>) {
+    v.key(.Enter, ui.Mods {}, .Enter)
+    v.key(.Escape, ui.Mods {}, .Escape)
+    // The same keys for whichever tabs show; the code viewer has two of its own.
+    if s.diff.on {
+        let sides: [u32; 4] = ['h', 'H', 'l', 'L']
+        for ch in sides { v.key(.Char { ch }, ui.Mods { cmd: true, shift: true }, .Act { ch: 't' }) }
+    } else {
+        v.key(.Char { ch: '1' }, ui.Mods { cmd: true }, .Tab { at: 0 })
+        v.key(.Char { ch: '2' }, ui.Mods { cmd: true }, .Tab { at: 1 })
+        v.key(.Char { ch: '3' }, ui.Mods { cmd: true }, .Tab { at: 2 })
+        let sides: [(u32, u64); 4] = [('h', 2), ('H', 2), ('l', 1), ('L', 1)]
+        for (ch, step) in sides { v.key(.Char { ch }, ui.Mods { cmd: true, shift: true }, .Tab { at: (s.tab() + step) % 3 }) }
+    }
+    v.key(.Char { ch: 'l' }, ui.Mods { cmd: true }, .Find)
+    v.key(.Char { ch: ',' }, ui.Mods { cmd: true }, .Settings)
+    // Hosts differ in how they report a shifted letter.
+    let views: [(u32, bool); 4] = [('j', true), ('J', true), ('k', false), ('K', false)]
+    for (ch, down) in views { v.key(.Char { ch }, ui.Mods { cmd: true, shift: true }, .View { down }) }
+    if s.mode is .Choose { .. } | .Projects {
+        v.key(.Down, ui.Mods {}, .Next { down: true })
+        v.key(.Up, ui.Mods {}, .Next { down: false })
+        let moves: [(u32, bool); 4] = [('n', true), ('j', true), ('p', false), ('k', false)]
+        for (ch, down) in moves { v.key(.Char { ch }, ui.Mods { ctrl: true }, .Next { down }) }
+        return
+    }
+    if s.mode is .Filter | .NewBranch | .Search { return }
+    if s.mode is .Settings {
+        v.key(.Down, ui.Mods {}, .Next { down: true })
+        v.key(.Up, ui.Mods {}, .Next { down: false })
+        v.key(.Char { ch: 'j' }, ui.Mods {}, .Next { down: true })
+        v.key(.Char { ch: 'k' }, ui.Mods {}, .Next { down: false })
+        let rows = s.settings_rows()
+        if s.set_at < rows.len() && rows[s.set_at] is .Root(at) { v.key(.Char { ch: 'd' }, ui.Mods {}, .DropRoot { at }) }
+        return
+    }
+    v.key(.Down, ui.Mods {}, .Key { ch: 'j' })
+    v.key(.Up, ui.Mods {}, .Key { ch: 'k' })
+    v.key(.Char { ch: 'd' }, ui.Mods { ctrl: true }, .Half { down: true })
+    v.key(.Char { ch: 'u' }, ui.Mods { ctrl: true }, .Half { down: false })
+    // Code has keys of its own; those of the lists stop there.
+    if s.diff.on {
+        plain_keys(CODE_KEYS, mut v)
+        v.key(.Left, ui.Mods {}, .Key { ch: 'h' })
+        v.key(.Right, ui.Mods {}, .Key { ch: 'l' })
+        v.key(.Char { ch: 'o' }, ui.Mods { ctrl: true }, .Back)
+        v.key(.Char { ch: 't' }, ui.Mods { ctrl: true }, .Back)
+        v.key(.Char { ch: '[' }, ui.Mods { cmd: true }, .Back)
+        v.key(.Char { ch: 'i' }, ui.Mods { ctrl: true }, .Ahead)
+        v.key(.Char { ch: ']' }, ui.Mods { cmd: true }, .Ahead)
+        return
+    }
+    plain_keys(KEYS, mut v)
+    // These would change the list behind an issue that is being read.
+    if !s.issues || s.iss.open == 0 { plain_keys(LIST_KEYS, mut v) }
+    v.key(.Char { ch: 'k' }, ui.Mods { cmd: true }, .Act { ch: '/' })
+    if s.made > 0 { v.key(.Char { ch: 'o' }, ui.Mods { cmd: true }, .Made) }
+    v.key(.Char { ch: 'o' }, ui.Mods { ctrl: true }, .Web { pulls: false })
+    v.key(.Char { ch: 'p' }, ui.Mods { ctrl: true }, .Web { pulls: true })
+}
+
+fn plain_keys(keys: str, mut v: ui.View<Msg>) {
+    for i in 0..keys.len() {
+        let ch = keys.byte(i).to_u32()
+        v.key(.Char { ch }, ui.Mods {}, .Key { ch })
+        // Hosts differ in whether a shifted character still reports Shift.
+        v.key(.Char { ch }, ui.Mods { shift: true }, .Key { ch })
+    }
+}
+
+fn draw_title(mut v: ui.View<Msg>) {
+    let name = v.style(ink(TEXT, 13.0, ui.FACE_SEMIBOLD))
+    v.row("title", ui.Box { h: .Fixed(TITLE_H), gap: 8.0, align: .Center, pad: ui.Insets { left: 88.0, top: 0.0, right: 0.0, bottom: 8.0 } }) { mut v =>
+        icon(mut v, "arrow.triangle.branch", MUTED)
+        v.text("name", "Bunkai", name)
+    }
+}
+
+fn draw_sidebar(s: State, mut v: ui.View<Msg>) {
+    let side = v.style(ui.Style { bg: .Some(rgb(PANEL_BG)), clip_children: true })
+    let head = v.style(ink(MUTED, 12.0, ui.FACE_MEDIUM))
+    v.col("side", ui.Box { w: .Fixed(SIDE_W), h: .Fill, gap: 2.0, style: side, pad: ui.Insets.all(GAP) }) { mut v =>
+        draw_tabs(s, mut v)
+        for i in 0..VIEWS.len() { draw_view_link(s, i, mut v) }
+        v.spacer("s1", .Fill, .Fixed(8.0))
+        line(mut v, "l1")
+        v.row("repos", ui.Box { h: .Fixed(32.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            if s.mode is .Projects {
+                let typed = v.style(ink(TEXT, 13.0, ui.FACE_REGULAR))
+                v.field("input", "Find a project", s.iss.want, ui.FieldSpec { h: .Fixed(26.0), style: typed }) { move text => Msg.Input { text: move text } }
+            } else {
+                v.on_click(.Find)
+                v.text("t", "Repositories", head)
+                v.space()
+                v.text("key", "⌘L", head)
+            }
+        }
+
+        let finding = s.mode is .Projects
+        let firsts = s.projects(if finding { s.iss.want.clone() } else { "" })
+        let at = if finding { s.iss.at } else { s.project_at() }
+        let here = if s.selected() is .Some(t) { t.root.clone() } else { "" }
+        if finding && firsts.is_empty() { v.text("none", "  No such project", head) }
+        let used = TITLE_H + TABS_H + 10.0 + 4.0 * 36.0 + 32.0 + 40.0 + 60.0
+        let (from, to) = window_of(firsts.len(), at, s.h - used, 30.0)
+        for n in from..to { draw_repo(s.trees[firsts[n]], s.trees[firsts[n]].root == here, finding && n == at, n, mut v) }
+
+        v.space()
+        line(mut v, "l2")
+        v.row("git", ui.Box { h: .Fixed(30.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            let dot = v.style(ui.Style { bg: .Some(rgb(GREEN)), corners: .Capsule })
+            v.rect("dot", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: dot })
+            v.text("version", "Git ${s.git}", head)
+            v.space()
+            v.row("settings", ui.Box { w: .Hug, h: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                v.on_click(.Settings)
+                icon(mut v, "gearshape", MUTED)
+                v.text("key", "⌘,", head)
+            }
+        }
+    }
+}
+
+fn draw_tabs(s: State, mut v: ui.View<Msg>) {
+    let rail = v.style(ui.Style { radius: 8.0, bg: .Some(rgb(CENTER_BG)) })
+    v.row("tabs", ui.Box { h: .Fixed(TABS_H), style: rail, pad: ui.Insets.all(3.0) }) { mut v =>
+        for i in 0..3 {
+            let on = s.tab() == i
+            let box = v.style(ui.Style { radius: 6.0, bg: .Some(rgb(if on { 0x33333d } else { CENTER_BG })), hover_bg: .Some(rgb(if on { 0x33333d } else { RAISED_BG })) })
+            let text = v.style(ink(if on { TEXT } else { MUTED }, 12.0, ui.FACE_MEDIUM))
+            v.row_at("tab", i, ui.Box { w: .Fixed(if i == 0 { 80.0 } else { 52.0 }), h: .Fill, align: .Center, justify: .Center, style: box }) { mut v =>
+                v.on_click(.Tab { at: i })
+                v.text("label", if i == 0 { "Worktrees" } else if i == 1 { "Issues" } else { "PRs" }, text)
+            }
+        }
+    }
+    v.spacer("tabs_gap", .Fill, .Fixed(6.0))
+}
+
+fn draw_view_link(s: State, i: u64, mut v: ui.View<Msg>) {
+    let (label, symbol) = if s.tab() == 2 { PULL_VIEWS[i] } else if s.issues { ISSUE_VIEWS[i] } else { (VIEWS[i].0, VIEWS[i].2) }
+    let on = if s.issues { s.iss.view == i } else { s.filter == VIEWS[i].1 }
+    let count_text = if s.issues { "${s.iss.count(i)}" } else { "${s.matching(VIEWS[i].1).len()}" }
+    let c = if on { VIOLET } else { BODY }
+    let box = v.style(ui.Style {
+        radius: 7.0
+        bg: if on { .Some(rgb(0x2c2740)) } else { .None }
+        hover_bg: .Some(rgb(if on { 0x2c2740 } else { RAISED_BG }))
+    })
+    let text = v.style(ink(c, 13.0, ui.FACE_MEDIUM))
+    let count = v.style(ink(if on { TEXT } else { MUTED }, 11.0, ui.FACE_MEDIUM))
+    v.row_at("view", i, ui.Box { h: .Fixed(34.0), gap: 10.0, align: .Center, style: box, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        v.on_click(.Act { ch: '1' + i.to_u32() })
+        icon(mut v, symbol, c)
+        v.text("label", label, text)
+        v.space()
+        v.text("count", count_text, count)
+    }
+}
+
+fn draw_repo(t: Tree, on: bool, aimed: bool, n: u64, mut v: ui.View<Msg>) {
+    let c = if on || aimed { TEXT } else { MUTED }
+    let box = v.style(ui.Style { radius: 7.0, bg: if aimed { .Some(rgb(0x33333d)) } else { .None }, hover_bg: .Some(rgb(RAISED_BG)) })
+    let text = v.style(ink(c, 13.0, ui.FACE_REGULAR))
+    let dot = v.style(ui.Style { bg: .Some(rgb(if on { VIOLET } else { 0x4b4b55 })), corners: .Capsule })
+    v.row_at("repo", n, ui.Box { h: .Fixed(28.0), gap: 10.0, align: .Center, style: box, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        v.on_click(.Project { path: t.path.clone() })
+        icon(mut v, "folder", c)
+        v.text("name", clip(t.project, 19), text)
+        v.space()
+        v.rect("dot", ui.Box { w: .Fixed(6.0), h: .Fixed(6.0), style: dot })
+    }
+}
+
+fn draw_search(s: State, mut v: ui.View<Msg>) {
+    let box = v.style(ui.Style { radius: 8.0, bg: .Some(rgb(PANEL_BG)), border_w: 1.0, border: .Some(rgb(LINE)), clip_children: true })
+    let typed_text = if s.issues { s.iss.filter.clone() } else { s.filter.clone() }
+    let hint = v.style(ink(MUTED, 13.0, ui.FACE_REGULAR))
+    let typed = v.style(ink(TEXT, 13.0, ui.FACE_REGULAR))
+    let cap = v.style(ui.Style { radius: 5.0, bg: .Some(rgb(RAISED_BG)), pad: ui.Insets.xy(7.0, 3.0), ..ink(MUTED, 11.0, ui.FACE_MEDIUM) })
+    v.row("search", ui.Box { h: .Fixed(SEARCH_H), gap: 8.0, align: .Center, style: box, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+        if s.mode is .Filter {
+            icon(mut v, "magnifyingglass", MUTED)
+            v.field("input", if s.issues { "Search ${s.iss.noun()}" } else { "Search worktrees" }, typed_text, ui.FieldSpec { h: .Fixed(26.0), style: typed }) { move text => Msg.Input { text: move text } }
+        } else {
+            v.on_click(.Act { ch: '/' })
+            icon(mut v, "magnifyingglass", MUTED)
+            if typed_text.is_empty() { v.text("hint", if s.issues { "Search ${s.iss.noun()}…" } else { "Search worktrees…" }, hint) } else { v.text("typed", typed_text, typed) }
+            v.space()
+            v.text("cap", "⌘K", cap)
+        }
+    }
+}
+
+/// The height left for the list under the search box.
+fn list_room(s: State) -> f32 { s.h - TITLE_H - 1.0 - SEARCH_H - FOOT_H - 4.0 * GAP }
+
+/// Draws only the rows that fit, scrolled so the cursor stays in the middle.
+fn draw_list(s: State, mut v: ui.View<Msg>) {
+    let rows = s.rows()
+    let head = v.style(ink(MUTED, 12.0, ui.FACE_MEDIUM))
+    if rows.is_empty() {
+        let text = if !s.busy.is_empty() { "Looking for worktrees…" } else if s.filter.is_empty() { "No git projects found. Choose where to look with ⌘," } else { "Nothing matches “${s.filter}”" }
+        v.text("empty", text, head)
+        return
+    }
+    // Project headings are lines too, so the scroll position counts them.
+    let lines: Vec<(bool, u64)> = []
+    let at: u64 = 0
+    for i in 0..rows.len() {
+        if i == 0 || s.trees[rows[i]].root != s.trees[rows[i - 1]].root { lines.push((true, i)) }
+        if i == s.cursor { at = lines.len() }
+        lines.push((false, i))
+    }
+    let (low, high) = s.span()
+    let (from, to) = window_of(lines.len(), at, list_room(s), ROW_H)
+    // What the branch name gets once the columns on its right have theirs, in 7.9 pt characters.
+    let chars = std.num.max<f32>((s.w - SIDE_W - DETAIL_W - 310.0) / 7.9, 12.0).to_u64()
+    v.col("list", ui.Box { h: .Fill }) { mut v =>
+        for n in from..to {
+            let (heading, i) = lines[n]
+            let t = s.trees[rows[i]]
+            if heading {
+                v.row_at("project", i, ui.Box { h: .Fixed(ROW_H), align: .End, pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 4.0 } }) { mut v =>
+                    v.text("name", t.project, head)
+                }
+            } else {
+                draw_row(t, i == s.cursor, !s.visual.is_empty() && i >= low && i <= high, i, chars, mut v)
+            }
+        }
+    }
+}
+
+fn draw_row(t: Tree, on: bool, picked: bool, i: u64, chars: u64, mut v: ui.View<Msg>) {
+    let fill: u32 = if picked { if on { 0x463a70 } else { 0x2c2740 } } else if on { 0x33333d } else { CENTER_BG }
+    let box = v.style(ui.Style {
+        radius: 7.0, clip_children: true, bg: .Some(rgb(fill))
+        hover_bg: .Some(rgb(if on || picked { fill } else { 0x1d1d22 }))
+    })
+    let name = v.style(ink(if on { 0xffffff } else { BODY }, 13.0, ui.FACE_MONO))
+    let small = v.style(ink(MUTED, 12.0, ui.FACE_MONO))
+    let state = v.style(ink(verdict_rgb(t), 12.0, ui.FACE_MEDIUM))
+    let stale = v.style(ink(VIOLET, 12.0, ui.FACE_MEDIUM))
+    v.row_at("tree", i, ui.Box { h: .Fixed(ROW_H), gap: 12.0, align: .Center, style: box, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+        v.on_click(.Pick { path: t.path.clone() })
+        v.text("branch", clip(t.title(), chars), name)
+        v.space()
+        if !t.stale.is_empty() { v.text("stale", "stale", stale) }
+        if t.dirty > 0 { v.text("dirty", "±${t.dirty}", small) }
+        if t.ahead > 0 { v.text("ahead", "↑${t.ahead}", small) }
+        if t.behind > 0 { v.text("behind", "↓${t.behind}", small) }
+        v.text("verdict", t.verdict(), state)
+    }
+}
+
+fn draw_detail(s: State, mut v: ui.View<Msg>) {
+    let side = v.style(ui.Style { bg: .Some(rgb(PANEL_BG)), clip_children: true })
+    v.col("detail", ui.Box { w: .Fixed(DETAIL_W), h: .Fill, gap: 14.0, style: side, pad: ui.Insets.all(16.0) }) { mut v =>
+        if s.selected() is .Some(t) {
+            // Long file lists are cut off here rather than pushing the buttons out of the window.
+            let facts = v.style(ui.Style { clip_children: true })
+            let max_h = std.num.max<f32>(s.h - TITLE_H - FOOT_H - 350.0, 60.0)
+            v.col("facts", ui.Box { gap: 16.0, max_h, style: facts }) { mut v =>
+                if s.visual.is_empty() { draw_facts(t, s.asks_stash(), mut v) } else { draw_picked(s.picked(), mut v) }
+            }
+            line(mut v, "l")
+            draw_actions(s, mut v)
+        }
+    }
+}
+
+/// What a selection holds, and which of it will stay behind.
+fn draw_picked(trees: Vec<Tree>, mut v: ui.View<Msg>) {
+    let title = v.style(ink(TEXT, 14.0, ui.FACE_SEMIBOLD))
+    let body = v.style(ink(BODY, 13.0, ui.FACE_REGULAR))
+    let muted = v.style(ink(MUTED, 12.0, ui.FACE_REGULAR))
+    let warn = v.style(ink(AMBER, 12.0, ui.FACE_REGULAR))
+    v.text("title", "${trees.len()} selected", title)
+    for i in 0..trees.len() {
+        let t = trees[i]
+        v.text("name$i", clip(t.title(), 34), if t.is_main { muted } else { body })
+        if t.is_main { v.text("why$i", "main worktree of ${t.project}, skipped", muted)
+        } else if t.dirty > 0 { v.text("why$i", "uncommitted changes, git will keep it", warn) }
+    }
+}
+
+/// What a pane is about: its title in two lines at most, and one quiet line with its state.
+fn pane_head(mut v: ui.View<Msg>, title: str, state: str, c: u32, rest: str) {
+    let big = v.style(ink(TEXT, 14.0, ui.FACE_SEMIBOLD))
+    let word = v.style(ink(c, 12.0, ui.FACE_SEMIBOLD))
+    let muted = v.style(ink(MUTED, 12.0, ui.FACE_REGULAR))
+    v.col("head", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
+        v.text("title", fit(title, (DETAIL_W - 32.0) * 1.8, S_BOLD), big)
+        v.row("under", ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
+            let room = DETAIL_W - 32.0 - if state.is_empty() { 0.0 } else { 8.0 + text_w(state, S_BOLD) }
+            if !state.is_empty() { v.text_box("state", state, .Hug, .Hug, word) }
+            v.text("rest", fit(rest, room * 1.05, S_BODY), muted)
+        }
+    }
+}
+
+/// One fact: a quiet name in a fixed column, so that the values line up.
+fn prop(mut v: ui.View<Msg>, key: str, name: str, value: str, c: u32) {
+    let label = v.style(ink(MUTED, 12.0, ui.FACE_REGULAR))
+    let text = v.style(ink(c, 12.0, ui.FACE_REGULAR))
+    v.row(key, ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
+        v.text_box("label", name, .Fixed(PROP_W), .Hug, label)
+        v.text("value", value, text)
+    }
+}
+
+/// `/Users/ann/code` as `~/code`.
+fn short_path(path: str) -> str {
+    let p = path.split("/")
+    if p.len() < 4 || p[1] != "Users" { return path.clone() }
+    "~/${std.text.join(p[3..p.len()].to_vec(), "/")}"
+}
+
+fn draw_facts(t: Tree, asks_stash: bool, mut v: ui.View<Msg>) {
+    let word = if t.missing { "Missing" } else if !t.error.is_empty() { "Error" } else if t.base.is_empty() { "No main branch" } else if t.behind == 0 { "Up to date" } else { "${t.behind} behind" }
+    pane_head(mut v, t.title(), word, verdict_rgb(t), if t.age_days == 0 { "today" } else { "${t.age_days}d ago" })
+    v.col("props", ui.Box { gap: 8.0 }) { mut v => draw_tree_props(t, asks_stash, mut v) }
+}
+
+fn draw_tree_props(t: Tree, asks_stash: bool, mut v: ui.View<Msg>) {
+    let body = v.style(ink(BODY, 12.0, ui.FACE_REGULAR))
+    let muted = v.style(ink(MUTED, 12.0, ui.FACE_REGULAR))
+    if asks_stash {
+        prop(mut v, "local", "In the way", if t.local.len() == 1 { "1 local change" } else { "${t.local.len()} local changes" }, AMBER)
+        for i in 0..std.num.min<u64>(t.local.len(), 12) { v.text("local$i", t.local[i], body) }
+        if t.local.len() > 12 { v.text("more", "and ${t.local.len() - 12} more", muted) }
+        return
+    }
+    if !t.error.is_empty() { prop(mut v, "error", "Error", t.error, RED) }
+    if !t.stale.is_empty() { prop(mut v, "stale", "Stale", t.stale, VIOLET) }
+    if !t.missing && t.error.is_empty() {
+        if t.behind > 0 { prop(mut v, "rebase", "Rebase", if t.conflicts.is_empty() { "No conflicts expected" } else if t.conflicts.len() == 1 { "1 file conflicts" } else { "${t.conflicts.len()} files conflict" }, if t.conflicts.is_empty() { BODY } else { RED }) }
+        for i in 0..std.num.min<u64>(t.conflicts.len(), 8) { v.text("file$i", t.conflicts[i], body) }
+        if t.conflicts.len() > 8 { v.text("more", "and ${t.conflicts.len() - 8} more", muted) }
+        if t.dirty > 0 { prop(mut v, "dirty", "Changes", "${t.dirty} uncommitted", BODY) }
+        if t.ahead > 0 { prop(mut v, "ahead", "Commits", "${t.ahead} of its own", BODY) }
+        if t.remote_only > 0 { prop(mut v, "remote", "Origin", "Differs; P force-pushes", BODY) }
+        prop(mut v, "subject", "Latest", fit(t.subject, 330.0, S_BODY), BODY)
+    }
+    prop(mut v, "path", "Folder", short_path(t.path), BODY)
+}
+
+/// The buttons under the details; while a question is open, its answers.
+fn draw_actions(s: State, mut v: ui.View<Msg>) {
+    let head = v.style(ink(MUTED, 12.0, ui.FACE_MEDIUM))
+    v.col("actions", ui.Box { gap: 4.0 }) { mut v =>
+        if s.mode is .Confirm { .. } {
+            v.text("head", "Continue?", head)
+            if s.asks_stash() {
+                action(mut v, "p", "arrow.uturn.backward", "Stash, rebase, put back", "p", .Key { ch: 'p' })
+                action(mut v, "y", "archivebox", "Stash, rebase, keep stash", "y", .Key { ch: 'y' })
+            } else {
+                action(mut v, "y", "checkmark", "Yes", "y", .Key { ch: 'y' })
+            }
+            action(mut v, "n", "xmark", "Cancel", "n", .Key { ch: 'n' })
+        } else if !s.visual.is_empty() {
+            v.text("head", "Selection", head)
+            action(mut v, "remove", "trash", "Remove selected", "d", .Act { ch: 'd' })
+            action(mut v, "cancel", "xmark", "Cancel", "esc", .Escape)
+        } else {
+            v.text("head", "Actions", head)
+            action(mut v, "open", "folder", "Open", "⏎", .Act { ch: 'o' })
+            action(mut v, "fetch", "arrow.triangle.2.circlepath", "Fetch", "f", .Act { ch: 'f' })
+            // Once rebased there is nothing left to rebase, and pushing is the next step.
+            if s.selected() is .Some(t) && t.remote_only > 0 && t.behind == 0 {
+                action(mut v, "push", "arrow.up.to.line", "Force-push", "P", .Act { ch: 'P' })
+            } else {
+                action(mut v, "rebase", "arrow.triangle.branch", "Rebase onto main", "r", .Act { ch: 'r' })
+            }
+            if s.made > 0 && s.selected() is .Some(t) && t.path == s.made_from { action(mut v, "pr", "arrow.triangle.pull", "Open PR #${s.made}", "⌘O", .Made)
+            } else { action(mut v, "pr", "arrow.triangle.pull", "Create PR", "p", .Act { ch: 'p' }) }
+            action(mut v, "add", "plus", "Add worktree", "a", .Act { ch: 'a' })
+            action(mut v, "copy", "doc.on.doc", "Copy path", "y", .Act { ch: 'y' })
+            action(mut v, "remove", "trash", "Remove", "dd", .Act { ch: 'd' })
+        }
+    }
+}
+
+fn action(mut v: ui.View<Msg>, key: str, symbol: str, label: str, shortcut: str, move msg: Msg) {
+    let box = v.style(ui.Style { radius: 7.0, bg: .Some(rgb(RAISED_BG)), hover_bg: .Some(rgb(HOVER_BG)) })
+    let text = v.style(ink(TEXT, 13.0, ui.FACE_REGULAR))
+    let small = v.style(ink(MUTED, 12.0, ui.FACE_MONO))
+    v.row(key, ui.Box { h: .Fixed(32.0), gap: 10.0, align: .Center, style: box, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+        v.on_click(move msg)
+        icon(mut v, symbol, BODY)
+        v.text("label", label, text)
+        v.space()
+        v.text("key", shortcut, small)
+    }
+}
+
+fn draw_footer(s: State, mut v: ui.View<Msg>) {
+    let bar = v.style(ui.Style { bg: .Some(rgb(RAISED_BG)), radius: 8.0, clip_children: true })
+    let muted = v.style(ink(MUTED, 12.0, ui.FACE_MONO))
+    let loud = v.style(ink(TEXT, 12.0, ui.FACE_MONO))
+    let under = v.style(ui.Style { bg: .Some(rgb(CENTER_BG)) })
+    // Characters that fit, 7.3 pt each, with the loader's share taken off while it shows.
+    let busy = busy_text(s)
+    let loader = if busy.is_empty() { 0.0 } else { 30.0 + 7.3 * (busy.len() + 1).to_f32() }
+    let room = std.num.max<f32>((s.w - (if s.diff.on { FILES_W } else { SIDE_W }) - 2.0 * GAP - 28.0 - loader) / 7.3, 12.0).to_u64()
+    v.col("under", ui.Box { h: .Fixed(FOOT_H + GAP), style: under, pad: ui.Insets { left: GAP, top: 0.0, right: GAP, bottom: GAP } }) { mut v =>
+        v.row("foot", ui.Box { h: .Fill, gap: 8.0, align: .Center, style: bar, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+            match s.mode {
+                .NewBranch => {
+                    v.text("ask", "New branch:", loud)
+                    v.field("input", "Branch for the new worktree", s.branch, ui.FieldSpec { h: .Fixed(26.0), style: loud }) { move text => Msg.Input { text: move text } }
+                }
+                .Search => {
+                    v.text_box("ask", "/", .Hug, .Hug, loud)
+                    v.field("input", "Search in this file", s.diff.query, ui.FieldSpec { h: .Fixed(26.0), style: loud }) { move text => Msg.Input { text: move text } }
+                }
+                .Confirm { question, .. } => v.text("ask", clip(question, room), loud)
+                _ => {
+                    let hint = if s.mode is .Settings { "j/k move  ⏎ choose  d remove folder  esc close"
+                    } else if s.diff.hits_on { "j/k move  ⏎ open  esc back"
+                    } else if s.diff.on && s.diff.marked { "VISUAL  a comment  y copy  esc cancel"
+                    } else if s.diff.on {
+                        "gd definition  gr uses  ^o back  V select  a comment  r review  J/K file  ${if s.diff.tree { "⌘⇧H/L changes" } else { "⌘⇧H/L all files" }}  esc close"
+                    } else if s.issues && s.iss.open > 0 {
+                        "j/k scroll  n/N next  h back${if s.iss.pulls { "  d diff  r review" } else { "" }}  c comment  t labels  a assign  x close  w worktree  b browser"
+                    } else if s.issues {
+                        "j/k move  {/} project  ⌘⇧J/K view  / search  ⏎ read  c comment  t labels  a assign  w worktree  ⌘⇧H/L tab  q hide"
+                    } else if s.visual.is_empty() {
+                        "j/k move  ⌘⇧J/K view  / filter  ⏎ open  a add  dd remove  V select  p PR  ^o repo  ^p PRs  ⌘⇧H/L tab  q hide"
+                    } else { "VISUAL  j/k {/} gg G extend  d remove  esc cancel" }
+                    if !s.note.is_empty() { v.text("note", clip(s.note.replace("\n", " "), room), loud) } else { v.text("hint", clip(hint, room), muted) }
+                }
+            }
+            if !busy.is_empty() {
+                v.space()
+                ui.kit.spinner(mut v, "spinner", 14.0, rgb(VIOLET))
+                v.text("busy", "$busy…", loud)
+            }
+        }
+    }
+}
+
+/// What is going on: git work first, then what is being sent or fetched.
+fn busy_text(s: State) -> str {
+    if !s.busy.is_empty() { return s.busy.clone() }
+    if s.iss.busy == "issues" && s.iss.index.loading && s.iss.index.total > 0 { return "Loading ${s.iss.noun()} ${s.iss.index.open_count()}/${s.iss.index.total}" }
+    if !s.iss.busy.is_empty() { return busy_label(s.iss.busy) }
+    if !s.parked.busy.is_empty() { return busy_label(s.parked.busy) }
+    if s.diff.busy() { return busy_label("diff") }
+    if s.iss.reading { "Fetching comments" } else { "" }
+}
+
+/// Keeps the keyboard in the text field while one is shown.
+fn focus_input(s: State, mut cmds: ui.Cmds<Msg>) {
+    let right = ui.key("root").child("main").child("right")
+    if s.mode is .Filter { cmds.focus(right.child("top").child("center").child("search").child("input")) }
+    if s.mode is .Choose { .. } { cmds.focus(right.child("top").child("detail").child("find").child("input")) }
+    if s.mode is .Projects { cmds.focus(ui.key("root").child("main").child("side").child("repos").child("input")) }
+    if s.mode is .NewBranch | .Search { cmds.focus(right.child("under").child("foot").child("input")) }
+}

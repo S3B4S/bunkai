@@ -1,0 +1,114 @@
+/// Finds where a name is defined and used, by searching the local clone at the commit that shows.
+/// shortcut: goes by names and keywords, use a language server when that picks wrong too often
+namespace bunkai
+
+/// `def` is 1 for a definition and 2 for one that only counts nearby, such as `let`.
+@derive(std.Json, std.Eq)
+pub struct Hit { pub path: str, pub line: u64, pub text: str, pub def: u64 = 0 }
+
+const MAX_USES: u64 = 500
+
+priv fn look(root: str, name: str, sha: str) -> Result<Vec<Hit>, str> needs { std.sys.Process } {
+    if root.is_empty() || name.is_empty() || sha.is_empty() { return .Err("nothing to search") }
+    if run_git(root, ["cat-file", "-e", "$sha^{commit}"]) is .Err(_) {
+        if run_git(root, ["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin", sha.clone()]) is .Err(e) { return .Err("could not fetch this commit: $e") }
+    }
+    let out: Vec<Hit> = []
+    match run_git(root, ["-c", "core.quotepath=off", "grep", "-n", "-I", "-w", "-F", "--no-color", "--full-name", "-e", name.clone(), sha.clone(), "--"]) {
+        // Without a match git fails and says nothing.
+        .Err(e) => if !e.is_empty() { return .Err(e.clone()) }
+        .Ok(t) => {
+            let uses: u64 = 0
+            for l in t.lines() {
+                let .Some(h) = parse_hit(l, sha, name) else { continue }
+                if h.def == 0 { uses += 1; if uses > MAX_USES { continue } }
+                out.push(h.clone())
+            }
+        }
+    }
+    .Ok(move out)
+}
+
+/// `sha:path:line:text`
+fn parse_hit(l: str, sha: str, name: str) -> Option<Hit> {
+    if !l.starts_with("$sha:") { return .None }
+    let rest = l[sha.len() + 1..l.len()].clone()
+    let p = rest.split(":")
+    if p.len() < 3 { return .None }
+    let line = std.num.parse_u64(p[1]) ?? 0
+    if line == 0 { return .None }
+    let text = l[sha.len() + p[0].len() + p[1].len() + 3..l.len()].clone()
+    .Some(Hit { path: p[0].clone(), line, def: defines(text, name, lang(p[0])), text: clip(text.trim(), 300) })
+}
+
+fn lang(path: str) -> str {
+    let p = path.split(".")
+    let end = p[p.len() - 1].clone()
+    let js: Vec<str> = ["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "vue", "svelte"]
+    if js.contains(end) { "js" } else if end == "pyi" { "py" } else { end }
+}
+
+/// Whether a line defines a name, as in `Hit.def`.
+pub fn defines(text: str, name: str, lang: str) -> u64 {
+    let line = text.trim()
+    if line.starts_with("//") || line.starts_with("#") || line.starts_with("*") { return 0 }
+    let inside = text.starts_with(" ") || text.starts_with("\t")
+    let words: Vec<str> = ["fn", "struct", "enum", "union", "trait", "type", "mod", "static", "class", "interface", "function", "def", "namespace", "macro_rules!", "func", "fun", "module", "object"]
+    let from: u64 = 0
+    while from < line.len() {
+        let rest = line[from..line.len()].clone()
+        let at = from + (rest.find(name) ?? rest.len())
+        if at >= line.len() { break }
+        let end = at + name.len()
+        from = end
+        if (at > 0 && letter(line.byte(at - 1))) || (end < line.len() && letter(line.byte(end))) { continue }
+        let before = line[0..at].trim().clone()
+        let after = line[end..line.len()].trim().clone()
+        let parts = before.split(" ")
+        let last = parts[parts.len() - 1].replace("*", "")
+        if words.contains(last) { return 1 }
+        // Go methods: `func (t T) name(`
+        if before.starts_with("func (") && before.ends_with(")") && after.starts_with("(") { return 1 }
+        let head = if before.starts_with("export ") { before[7..before.len()].trim().clone() } else { before.clone() }
+        let binds = head == "let" || head == "const" || head == "var" || head.starts_with("let ") || head.starts_with("const ") || head.starts_with("var ")
+        if binds && !head.contains("=") && !head.contains(":") {
+            return if head.starts_with("let") || (inside && lang == "js") { 2 } else { 1 }
+        }
+        if lang == "py" && before.is_empty() && ((after.starts_with("=") && !after.starts_with("==")) || (after.starts_with(":") && after.contains("="))) { return if inside { 2 } else { 1 } }
+        // Methods in a class or object: `async name(x) {`
+        if lang == "js" && inside && line.ends_with("{") && (after.starts_with("(") || after.starts_with("<")) {
+            let plain = true
+            let mods: Vec<str> = ["", "async", "public", "private", "protected", "static", "get", "set", "override", "readonly"]
+            for w in parts { if !mods.contains(w) { plain = false } }
+            if plain { return 1 }
+        }
+    }
+    0
+}
+
+/// What to show for a name at a place: its definitions, or its uses when asked, or when the place
+/// is the definition itself.
+pub fn answers(hits: Vec<Hit>, path: str, line: u64, uses: bool) -> (bool, Vec<Hit>) {
+    let here = false
+    let near: Option<Hit> = .None
+    let own: Vec<Hit> = []
+    let rest: Vec<Hit> = []
+    for h in hits {
+        if h.def == 0 || lang(h.path) != lang(path) { continue }
+        if h.path == path && h.line == line { here = true }
+        if h.def == 2 { if h.path == path && h.line <= line { near = .Some(h.clone()) }; continue }
+        if h.path == path { own.push(h.clone()) } else { rest.push(h.clone()) }
+    }
+    if uses || here { return (true, [h.clone() for h in hits if h.path != path || h.line != line]) }
+    if near is .Some(h) { return (false, [h.clone()]) }
+    if !own.is_empty() { return (false, move own) }
+    rest.sort_by({ a, b => if shared(a.path, path) == shared(b.path, path) { a.path.cmp(b.path) } else { shared(b.path, path).cmp(shared(a.path, path)) } })
+    (false, move rest)
+}
+
+/// How many bytes two paths have in common at the start.
+fn shared(a: str, b: str) -> u64 {
+    let i: u64 = 0
+    while i < a.len() && i < b.len() && a.byte(i) == b.byte(i) { i += 1 }
+    i
+}

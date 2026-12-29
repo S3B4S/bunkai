@@ -1,0 +1,373 @@
+/// GitHub issues and pull requests: fetching them with `gh`, the copy kept on disk, and changing them. Like git work
+/// this runs in a child process; the window only ever reads the copy.
+namespace bunkai
+
+@derive(std.Json, std.Eq)
+pub struct Label { pub name: str, pub color: str = "" }
+
+/// What a pull request has on top of an issue.
+@derive(std.Json, std.Eq)
+pub struct Pull {
+    pub draft: bool = false
+    pub merged: bool = false
+    pub head: str = ""
+    pub base: str = ""
+    /// Whether the branch lives in someone's fork.
+    pub fork: bool = false
+    /// GitHub's words: `APPROVED`, `CHANGES_REQUESTED`, `REVIEW_REQUIRED` or nothing.
+    pub review: str = ""
+    /// `SUCCESS`, `FAILURE`, `ERROR`, `PENDING`, `EXPECTED` or nothing.
+    pub checks: str = ""
+    /// People and teams whose review was asked for and has not come yet.
+    pub asked: Vec<str> = []
+}
+
+@derive(std.Json, std.Eq)
+pub struct Check { pub name: str, pub state: str, pub url: str = "" }
+
+/// What is only fetched for a pull request that is opened, because GitHub is slow to list it.
+@derive(std.Json, std.Eq)
+pub struct Detail {
+    pub conflicts: bool = false
+    pub added: u64 = 0
+    pub deleted: u64 = 0
+    pub files: u64 = 0
+    /// One for each check, with `ok`, `bad` or `wait` for its state.
+    pub checks: Vec<Check> = []
+}
+
+@derive(std.Json, std.Eq)
+pub struct Issue {
+    pub n: u64
+    pub title: str
+    pub author: str = "ghost"
+    /// Address of the author's avatar.
+    pub face: str = ""
+    pub closed: bool = false
+    /// Unix seconds.
+    pub created: u64 = 0
+    pub updated: u64 = 0
+    pub comments: u64 = 0
+    pub labels: Vec<Label> = []
+    pub people: Vec<str> = []
+    pub pull: Pull = Pull {}
+    /// The full load that last saw it; an open issue that a later one misses is gone.
+    pub gen: u64 = 0
+}
+
+/// Everything the list needs, in one file per repository. The texts are in a file per issue.
+@derive(std.Json, std.Eq)
+pub struct Index {
+    pub me: str = ""
+    pub issues: Vec<Issue> = []
+    /// Changes up to here are in, in GitHub's own notation.
+    pub since: str = ""
+    /// A full load in progress: where it goes on, and what `since` becomes when it is done.
+    pub loading: bool = false
+    pub cursor: str = ""
+    pub since_next: str = ""
+    pub gen: u64 = 0
+    pub full_at: u64 = 0
+    pub total: u64 = 0
+}
+
+@derive(std.Json, std.Eq)
+pub struct Comment {
+    pub author: str
+    pub face: str = ""
+    pub created: u64 = 0
+    pub body: str
+    /// For reviews: what was done, such as `approved`.
+    pub what: str = ""
+    /// When the discussion that a comment on code belongs to began; keeps its replies together.
+    pub start: u64 = 0
+    /// Where in the changes it belongs. `line` is 0 when GitHub no longer has a place for it, and
+    /// counts in the old file when `left` is set.
+    pub path: str = ""
+    pub line: u64 = 0
+    pub left: bool = false
+    pub resolved: bool = false
+    pub outdated: bool = false
+    /// The same for all comments of one discussion.
+    pub topic: u64 = 0
+    /// A comment of the review being written: its place there, plus one.
+    pub draft: u64 = 0
+}
+
+@derive(std.Json, std.Eq)
+pub struct Thread {
+    pub n: u64
+    pub body: str = ""
+    /// Whether `comments` was ever fetched; a sync only brings the issue's own text.
+    pub loaded: bool = false
+    pub comments: Vec<Comment> = []
+    pub detail: Detail = Detail {}
+}
+
+@derive(std.Json, std.Eq)
+pub struct Choices { pub labels: Vec<Label> = [], pub people: Vec<str> = [] }
+
+/// A web job's answer; the data itself is on disk by then.
+@derive(std.Json, std.Eq)
+pub struct WebReport { pub job: str, pub pulls: bool = false, pub repo: str, pub n: u64 = 0, pub note: str = "", pub failed: bool = false, pub more: bool = false, pub key: str = "", pub hits: Vec<Hit> = [] }
+
+@derive(std.Json)
+struct Found { issue: Issue, body: str }
+
+@derive(std.Json)
+struct Page { me: str, total: u64, next: str, newest: str, oldest: str = "", found: Vec<Found> }
+
+@derive(std.Json)
+struct Talk { issue: Issue, body: str, next: str, comments: Vec<Comment>, reviews: Vec<Comment> = [], detail: Detail = Detail {} }
+
+const PULL_FIELDS: str = "isDraft headRefName baseRefName isCrossRepository reviewDecision statusCheckRollup{state} reviewRequests(first:20){nodes{requestedReviewer{... on User{login} ... on Team{name}}}}"
+// shortcut: 100 checks, reviews and discussions per pull request, page through them when that is too few
+const DETAIL_FIELDS: str = "mergeable additions deletions changedFiles rollup:statusCheckRollup{contexts(first:100){nodes{... on CheckRun{name status conclusion detailsUrl} ... on StatusContext{context state targetUrl}}}} reviews(first:100){nodes{author{login avatarUrl(size:64)} state body submittedAt}} reviewThreads(first:100){nodes{path line diffSide isResolved isOutdated comments(first:50){nodes{author{login avatarUrl(size:64)} body createdAt}}}}"
+const FIELDS: str = "number title body state createdAt updatedAt author{login avatarUrl(size:64)} labels(first:20){nodes{name color}} assignees(first:20){nodes{login}}"
+/// Shapes GitHub's answer like the structs above.
+const SHAPE: str = "def one: {issue:({n:.number,title,author:(.author.login//\"ghost\"),face:(.author.avatarUrl//\"\"),closed:(.state!=\"OPEN\"),created:(.createdAt|fromdate),updated:(.updatedAt|fromdate),comments:.comments.totalCount,labels:[.labels.nodes[]|{name,color}],people:[.assignees.nodes[].login],gen:0} + (if .headRefName then {pull:{draft:.isDraft,merged:(.state==\"MERGED\"),head:.headRefName,base:.baseRefName,fork:.isCrossRepository,review:(.reviewDecision//\"\"),checks:(.statusCheckRollup.state//\"\"),asked:[.reviewRequests.nodes[].requestedReviewer|select(.)|(.login//.name//empty)]}} else {} end)),body};"
+/// Reviews without a text of their own only hold comments on code, which come from the discussions.
+const DETAIL_SHAPE: str = "{detail:{conflicts:(.mergeable==\"CONFLICTING\"),added:.additions,deleted:.deletions,files:.changedFiles,checks:[.rollup.contexts.nodes[]?|{name:(.name//.context//\"\"),url:(.detailsUrl//.targetUrl//\"\"),state:((if .status and .status!=\"COMPLETED\" then \"PENDING\" else (.conclusion//.state//\"\") end) as $$s|if ([\"SUCCESS\",\"NEUTRAL\",\"SKIPPED\"]|index($$s)) then \"ok\" elif ([\"PENDING\",\"EXPECTED\",\"\"]|index($$s)) then \"wait\" else \"bad\" end)}]},reviews:([.reviews.nodes[]|select(.submittedAt and (.body!=\"\" or .state==\"APPROVED\" or .state==\"CHANGES_REQUESTED\"))|{author:(.author.login//\"ghost\"),face:(.author.avatarUrl//\"\"),created:(.submittedAt|fromdate),body,what:(if .state==\"APPROVED\" then \"approved\" elif .state==\"CHANGES_REQUESTED\" then \"requested changes\" else \"reviewed\" end)}] + [.reviewThreads.nodes|to_entries[]|.key as $$i|.value as $$t|$$t.comments.nodes[]|{author:(.author.login//\"ghost\"),face:(.author.avatarUrl//\"\"),created:(.createdAt|fromdate),body,path:$$t.path,line:($$t.line//0),left:($$t.diffSide==\"LEFT\"),resolved:$$t.isResolved,outdated:$$t.isOutdated,topic:($$i+1),start:($$t.comments.nodes[0].createdAt|fromdate),what:(\"on \" + $$t.path + (if $$t.line then \":\" + ($$t.line|tostring) else \"\" end) + (if $$t.isResolved then \", resolved\" else \"\" end))}])}"
+
+pub fn cache_dir(repo: str) -> str needs { std.sys.Env } {
+    std.path.join(std.sys.Env.var("HOME") ?? "", "Library/Caches/bunkai/${repo.replace("/", "__")}")
+}
+
+/// Writes beside the file and swaps it in, so the window never reads half of one.
+fn save(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.Fs.write("$path.new", std.bytes.of_str(text))?
+    std.sys.Fs.rename("$path.new", path)?
+}
+
+/// An unreadable copy counts as none: it is fetched again.
+pub fn read_index(dir: str) -> Index needs { std.sys.Fs } {
+    try { std.json.decode<Index>(std.sys.Fs.read_text("$dir/index.json")?)? } catch { _ => Index {} }
+}
+
+pub fn read_thread(dir: str, n: u64) -> Thread needs { std.sys.Fs } {
+    try { std.json.decode<Thread>(std.sys.Fs.read_text("$dir/$n.json")?)? } catch { _ => Thread { n } }
+}
+
+pub fn read_choices(dir: str) -> Choices needs { std.sys.Fs } {
+    try { std.json.decode<Choices>(std.sys.Fs.read_text("$dir/choices.json")?)? } catch { _ => Choices {} }
+}
+
+/// Puts one fetched issue in the index. Closed ones are only kept when they were open here
+/// before, which makes them the "recently closed" view.
+pub fn Index.take(mut x: Index, move issue: Issue) {
+    issue.gen = x.gen
+    for i in 0..x.issues.len() {
+        if x.issues[i].n == issue.n { x.issues[i] = move issue; return }
+    }
+    if !issue.closed { x.issues.push(move issue) }
+}
+
+pub fn Index.open_count(x: Index) -> u64 {
+    let n: u64 = 0
+    for i in x.issues { if !i.closed { n += 1 } }
+    n
+}
+
+/// Ends a full load: whatever it did not see was deleted, moved or closed.
+pub fn Index.finish(mut x: Index, now: u64) {
+    let gen = x.gen
+    x.issues = [i.clone() for i in x.issues if i.closed || i.gen == gen]
+    x.since = x.since_next.clone()
+    x.loading = false
+    x.cursor = ""
+    x.full_at = now
+}
+
+fn newest_first(mut x: Index) { x.issues.sort_by({ a, b => if a.updated == b.updated { b.n.cmp(a.n) } else { b.updated.cmp(a.updated) } }) }
+
+fn run_gh(gh: str, args: Vec<str>) -> Result<str, str> needs { std.sys.Process } {
+    let c = std.sys.command(gh)
+    c.args = args.clone()
+    let outs = std.sys.run_batch([c], 1) catch { std.sys.IoError { .. } => return .Err("This needs GitHub's gh: brew install gh, then gh auth login") }
+    if ok(outs[0]) { .Ok(outs[0].stdout.clone()) } else { .Err(outs[0].stderr.trim()) }
+}
+
+/// `github.com/owner/name` in its three parts.
+fn parts(repo: str) -> (str, str, str) {
+    let p = repo.split("/")
+    if p.len() == 3 { (p[0].clone(), p[1].clone(), p[2].clone()) } else { ("github.com", "", "") }
+}
+
+fn graphql(gh: str, repo: str, query: str, vars: Vec<str>, jq: str) -> Result<str, str> needs { std.sys.Process } {
+    let (host, owner, name) = parts(repo)
+    let args: Vec<str> = ["api", "graphql", "--hostname", host, "-f", "query=$query", "-f", "owner=$owner", "-f", "name=$name", "--jq", "$SHAPE $jq"]
+    for v in vars { args.push("-F"); args.push(v.clone()) }
+    run_gh(gh, args)
+}
+
+/// Fetches one page: of a full load when there is none yet or one is under way, otherwise of
+/// what changed since the last time. Answers whether there is more to get.
+///
+/// Pull requests cannot be asked for by change date, and GitHub does not count a finished check as
+/// a change. So the latest 100 are read every time, and older ones back to the last time.
+priv fn sync(gh: str, dir: str, repo: str, pulls: bool, now: u64) -> Result<bool, str> needs { std.sys.Process, std.sys.Fs } {
+    let x = read_index(dir)
+    let full = x.loading || x.since.is_empty()
+    if full && !x.loading { x.gen += 1; x.loading = true; x.cursor = ""; x.since_next = "" }
+    let after = if full { x.cursor.clone() } else { "" }
+    let newest = x.since.clone()
+    loop {
+        let filter = if full { ",states:OPEN" } else if pulls { "" } else { ",filterBy:{since:\"${x.since}\"}" }
+        let kind = if pulls { "pullRequests" } else { "issues" }
+        let more = if pulls { PULL_FIELDS } else { "" }
+        // A full load only sees open pull requests, so what closes meanwhile has to come after it.
+        let first = if pulls && full { "(now-600|floor|todate)" } else { "(.nodes[0].updatedAt//\"\")" }
+        let query = "query($$owner:String!,$$name:String!,$$after:String){viewer{login} repository(owner:$$owner,name:$$name){open:$kind(states:OPEN){totalCount} list:$kind(first:100,after:$$after$filter,orderBy:{field:UPDATED_AT,direction:DESC}){pageInfo{hasNextPage endCursor} nodes{$FIELDS $more comments{totalCount}}}}}"
+        let vars: Vec<str> = if after.is_empty() { [] } else { ["after=$after"] }
+        let text = match graphql(gh, repo, query, vars, "{me:.data.viewer.login,total:.data.repository.open.totalCount} + (.data.repository.list|{next:(if .pageInfo.hasNextPage then .pageInfo.endCursor else \"\" end),newest:$first,oldest:(.nodes[-1].updatedAt//\"\"),found:[.nodes[]|one]})") {
+            .Ok(t) => t.clone()
+            .Err(e) => return .Err(e.clone())
+        }
+        let page = std.json.decode<Page>(text) catch { std.json.Bad { .. } => return .Err("GitHub's answer could not be read") }
+        x.me = page.me.clone()
+        x.total = page.total
+        // The first page is the newest; anything that changes from here on comes with the next sync.
+        if after.is_empty() {
+            if full { x.since_next = if page.newest.is_empty() { "1970-01-01T00:00:00Z" } else { page.newest.clone() }
+            } else if page.newest.cmp(newest) is .Greater { newest = page.newest.clone() }
+        }
+        try {
+            for f in page.found {
+                if f.issue.closed && !x.issues.any({ i => i.n == f.issue.n }) { continue }
+                let t = read_thread(dir, f.issue.n)
+                if t.body != f.body || (t.body.is_empty() && !t.loaded) {
+                    t.body = f.body.clone()
+                    save("$dir/${f.issue.n}.json", std.json.encode(t))?
+                }
+                x.take(f.issue.clone())
+            }
+            after = page.next.clone()
+            if pulls && !full && !(page.oldest.cmp(x.since) is .Greater) { after = "" }
+            if full {
+                x.cursor = after.clone()
+                if after.is_empty() { x.finish(now) }
+            } else if after.is_empty() {
+                x.since = move newest
+                // Deleted and moved issues never show up as a change; the count gives them away.
+                if x.open_count() != x.total && now > x.full_at + 3600 { x.since = "" }
+            } else { continue }
+            newest_first(mut x)
+            save("$dir/index.json", std.json.encode(x))?
+            return .Ok(x.loading || x.since.is_empty())
+        } catch { std.sys.IoError { .. } => return .Err("Could not store issues in $dir") }
+    }
+}
+
+fn Comment.begun(c: Comment) -> u64 { if c.start > 0 { c.start } else { c.created } }
+
+/// Fetches an issue or pull request with all its comments.
+priv fn fetch_thread(gh: str, dir: str, repo: str, pulls: bool, n: u64) -> Result<Issue, str> needs { std.sys.Process, std.sys.Fs } {
+    let t = Thread { n, loaded: true }
+    let after = ""
+    let kind = if pulls { "pullRequest" } else { "issue" }
+    let more = if pulls { "$PULL_FIELDS $DETAIL_FIELDS" } else { "" }
+    let extra = if pulls { "+ $DETAIL_SHAPE" } else { "" }
+    loop {
+        let query = "query($$owner:String!,$$name:String!,$$n:Int!,$$after:String){repository(owner:$$owner,name:$$name){one:$kind(number:$$n){$FIELDS $more comments(first:100,after:$$after){totalCount pageInfo{hasNextPage endCursor} nodes{author{login avatarUrl(size:64)} createdAt body}}}}}"
+        let vars: Vec<str> = ["n=$n"]
+        if !after.is_empty() { vars.push("after=$after") }
+        let text = match graphql(gh, repo, query, vars, ".data.repository.one|one + (.comments|{next:(if .pageInfo.hasNextPage then .pageInfo.endCursor else \"\" end),comments:[.nodes[]|{author:(.author.login//\"ghost\"),face:(.author.avatarUrl//\"\"),created:(.createdAt|fromdate),body}]}) $extra") {
+            .Ok(x) => x.clone()
+            .Err(e) => return .Err(e.clone())
+        }
+        let page = std.json.decode<Talk>(text) catch { std.json.Bad { .. } => return .Err("GitHub's answer could not be read") }
+        t.body = page.body.clone()
+        t.detail = page.detail.clone()
+        if after.is_empty() { t.comments = page.reviews.clone() }
+        for c in page.comments { t.comments.push(c.clone()) }
+        if !page.next.is_empty() { after = page.next.clone(); continue }
+        t.comments.sort_by({ a, b => if a.begun() == b.begun() { a.created.cmp(b.created) } else { a.begun().cmp(b.begun()) } })
+        try { save("$dir/$n.json", std.json.encode(t))? } catch { std.sys.IoError { .. } => return .Err("Could not store the issue in $dir") }
+        return .Ok(page.issue.clone())
+    }
+}
+
+priv fn rest_lines(gh: str, repo: str, what: str, jq: str) -> Result<str, str> needs { std.sys.Process } {
+    let (host, owner, name) = parts(repo)
+    run_gh(gh, ["api", "--hostname", host, "repos/$owner/$name/$what?per_page=100", "--paginate", "--jq", jq.clone()])
+}
+
+priv fn fetch_choices(gh: str, dir: str, repo: str) -> Result<str, str> needs { std.sys.Process, std.sys.Fs } {
+    let c = Choices {}
+    match rest_lines(gh, repo, "labels", ".[]|{name,color}|tojson") {
+        .Ok(t) => for l in t.lines() { try { c.labels.push(std.json.decode<Label>(l)?) } catch { std.json.Bad { .. } => () } }
+        .Err(e) => return .Err(e.clone())
+    }
+    // Only people with a say in the repository may ask who can be assigned.
+    if rest_lines(gh, repo, "assignees", ".[].login") is .Ok(t) { c.people = t.lines() }
+    try { save("$dir/choices.json", std.json.encode(c))? } catch { std.sys.IoError { .. } => return .Err("Could not store labels in $dir") }
+    .Ok("")
+}
+
+/// The job behind the `pr-` that marks one about a pull request.
+pub fn plain(job: str) -> str { if job.starts_with("pr-") { job[3..job.len()].clone() } else { job.clone() } }
+
+/// Jobs that talk to GitHub about issues, as `job repo [number [value]]`; with `pr-` in front of
+/// the job they are about pull requests.
+pub fn is_web(job: str) -> bool {
+    let all: Vec<str> = ["issues", "thread", "diff", "commit", "tree", "blob", "look", "note", "review", "choices", "comment", "close", "reopen", "label", "unlabel", "assign", "unassign"]
+    all.contains(plain(job))
+}
+
+/// One value for a `gh` option that otherwise splits at commas.
+fn quoted(value: str) -> str { "\"${value.replace("\"", "\"\"")}\"" }
+
+priv fn change(gh: str, pulls: bool, job: str, repo: str, n: str, value: str) -> Result<str, str> needs { std.sys.Process } {
+    let kind = if pulls { "pr" } else { "issue" }
+    let args: Vec<str> = if job == "comment" { [kind, "comment", n.clone(), "--repo=$repo", "--body=$value"]
+    } else if job == "close" || job == "reopen" { [kind, job.clone(), n.clone(), "--repo=$repo"]
+    } else {
+        let option = if job == "label" { "--add-label" } else if job == "unlabel" { "--remove-label" } else if job == "assign" { "--add-assignee" } else { "--remove-assignee" }
+        [kind, "edit", n.clone(), "--repo=$repo", "$option=${quoted(value)}"]
+    }
+    run_gh(gh, args)
+}
+
+pub fn web(gh: str, cache: str, args: Vec<str>, now: u64) -> WebReport needs { std.sys.Process, std.sys.Fs } {
+    let a: Vec<str> = args.clone()
+    while a.len() < 6 { a.push("") }
+    let n = std.num.parse_u64(a[2]) ?? 0
+    let pulls = a[0].starts_with("pr-")
+    a[0] = plain(a[0])
+    let dir = if pulls { "$cache/pulls" } else { cache.clone() }
+    let r = WebReport { job: a[0].clone(), pulls, repo: a[1].clone(), n }
+    let fail = ""
+    if a[0] == "issues" {
+        match sync(gh, dir, a[1], pulls, now) { .Ok(more) => r.more = more, .Err(e) => fail = e.clone() }
+    } else if a[0] == "choices" {
+        if fetch_choices(gh, dir, a[1]) is .Err(e) { fail = e.clone() }
+    } else if a[0] == "diff" {
+        if fetch_diff(gh, dir, a[1], n) is .Err(e) { fail = e.clone() }
+    } else if a[0] == "commit" || a[0] == "tree" || a[0] == "blob" {
+        r.key = a[3].clone()
+        if fetch_state(gh, dir, a[1], a[0], a[3], a[4]) is .Err(e) { fail = e.clone() }
+    } else if a[0] == "look" {
+        r.key = a[3].clone()
+        match look(a[4], a[3], a[5]) { .Err(e) => { r.failed = true; r.note = "Search: $e" }, .Ok(hits) => r.hits = hits.clone() }
+    } else if a[0] == "thread" {
+        if fetch_thread(gh, dir, a[1], pulls, n) is .Err(e) { fail = e.clone() }
+    } else {
+        if a[0] == "note" { r.key = std.text.join(args[0..std.num.min<u64>(args.len(), 9)].to_vec(), "\0") }
+        match if a[0] == "note" { post_note(gh, a) } else if a[0] == "review" { post_review(gh, a) } else { change(gh, pulls, a[0], a[1], a[2], a[3]) } {
+            .Err(e) => fail = e.clone()
+            .Ok(_) => {
+                r.note = if a[0] == "comment" { "Commented on #$n" } else if a[0] == "note" { "Commented on ${a[4]}" } else if a[0] == "review" { "${if a[3] == "APPROVE" { "Approved" } else if a[3] == "REQUEST_CHANGES" { "Requested changes on" } else { "Reviewed" }} #$n" } else if a[0] == "close" { "Closed #$n" } else if a[0] == "reopen" { "Reopened #$n" } else { "" }
+                // The change is made; if reading it back fails, the next sync brings it.
+                if fetch_thread(gh, dir, a[1], pulls, n) is .Ok(issue) {
+                    let x = read_index(dir)
+                    x.take(issue.clone())
+                    newest_first(mut x)
+                    try { save("$dir/index.json", std.json.encode(x))? } catch { std.sys.IoError { .. } => () }
+                }
+            }
+        }
+    }
+    if !fail.is_empty() { r.failed = true; r.note = "GitHub: $fail" }
+    r
+}

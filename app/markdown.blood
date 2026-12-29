@@ -1,0 +1,348 @@
+/// Turns the Markdown of an issue into lines that fit a width, so the window only has to draw the
+/// ones in view. Like GitHub does in issues, a line break in the source stays a line break.
+namespace bunkai
+
+const S_BODY: u8 = 0
+const S_BOLD: u8 = 1
+const S_CODE: u8 = 2
+const S_LINK: u8 = 3
+const S_HEAD: u8 = 4
+
+pub struct Span {
+    pub text: str
+    pub style: u8 = 0
+    pub url: str = ""
+    /// Whether a space separates it from the span before.
+    pub gap: bool = false
+}
+
+pub struct Line {
+    pub h: f32
+    pub indent: f32 = 0.0
+    pub bullet: str = ""
+    pub quote: bool = false
+    pub code: bool = false
+    pub rule: bool = false
+    /// Starts a post: 1 is the issue itself, 2 its first comment. 0 is an ordinary line.
+    pub post: u64 = 0
+    pub spans: Vec<Span> = []
+}
+
+/// Advance widths of the system font's printable ASCII, in thousandths of the font size.
+const REGULAR: [u32; 95] = [275, 305, 472, 624, 624, 919, 706, 291, 376, 376, 466, 624, 291, 466, 291, 299, 624, 458, 598, 621, 638, 612, 631, 563, 633, 631, 291, 291, 624, 624, 624, 507, 912, 668, 651, 710, 721, 590, 566, 741, 736, 262, 532, 653, 562, 868, 736, 766, 629, 766, 647, 631, 628, 731, 668, 962, 673, 649, 656, 376, 299, 376, 624, 578, 494, 546, 608, 554, 608, 565, 356, 604, 583, 241, 241, 537, 247, 864, 578, 585, 604, 604, 375, 518, 357, 578, 536, 769, 519, 537, 533, 376, 253, 376, 624]
+const SEMIBOLD: [u32; 95] = [261, 334, 530, 650, 650, 989, 726, 323, 406, 406, 474, 650, 323, 474, 323, 318, 659, 488, 623, 648, 665, 641, 661, 586, 668, 661, 323, 323, 650, 650, 650, 535, 918, 705, 674, 726, 734, 606, 582, 749, 762, 294, 572, 685, 579, 889, 753, 775, 654, 775, 673, 655, 645, 746, 698, 988, 705, 683, 665, 406, 318, 406, 650, 605, 494, 570, 632, 571, 632, 584, 385, 626, 610, 267, 266, 574, 274, 904, 605, 603, 628, 628, 409, 545, 389, 605, 562, 815, 554, 571, 551, 406, 279, 406, 650]
+const MONO_W: f32 = 7.42
+
+/// Width of `text` in points. Lines are broken with this instead of by asking the window, so
+/// layout can run before drawing; each piece of text is still sized exactly when it is drawn.
+pub fn text_w(text: str, style: u8) -> f32 {
+    let sum: u32 = 0
+    let n: u32 = 0
+    for c in text.chars() {
+        n += 1
+        let ascii = c >= 32 && c < 127
+        sum += if !ascii { 1000 } else if style == S_BOLD || style == S_HEAD { SEMIBOLD[(c - 32).to_u64()] } else { REGULAR[(c - 32).to_u64()] }
+    }
+    if style == S_CODE { return n.to_f32() * MONO_W }
+    sum.to_f32() / 1000.0 * if style == S_HEAD { 16.0 } else { 13.0 }
+}
+
+/// `text`, shortened with an ellipsis to fit `width`.
+pub fn fit(text: str, width: f32, style: u8) -> str {
+    if text_w(text, style) <= width { return text.clone() }
+    let hi = text.len()
+    let lo: u64 = 0
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        let cut = text.floor_char_boundary(mid)
+        if text_w(text[0..cut], style) + 13.0 <= width { lo = mid } else { hi = mid }
+    }
+    let cut = text.floor_char_boundary(lo)
+    "${text[0..cut].trim()}…"
+}
+
+fn find_at(text: str, what: str, start: u64) -> Option<u64> {
+    if start > text.len() { return .None }
+    try { .Some(text.find_from(what, start)?) } catch { std.NotFound { .. } => .None }
+}
+
+fn is_word(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b >= 128
+}
+
+/// Tags GitHub renders; anything else between angle brackets, such as `List<int>`, is text.
+fn is_tag(name: str) -> bool {
+    let known: Vec<str> = [
+        "a", "b", "blockquote", "br", "code", "dd", "del", "details", "div", "dl", "dt", "em", "h1", "h2", "h3", "h4", "h5", "h6",
+        "hr", "i", "img", "ins", "kbd", "li", "ol", "p", "picture", "pre", "s", "source", "span", "strong", "sub", "summary",
+        "sup", "table", "tbody", "td", "th", "thead", "tr", "ul", "video",
+    ]
+    known.contains(name)
+}
+
+fn attribute(tag: str, name: str) -> str {
+    let .Some(at) = find_at(tag, "$name=\"", 0) else { return "" }
+    let start = at + name.len() + 2
+    let .Some(end) = find_at(tag, "\"", start) else { return "" }
+    tag[start..end].clone()
+}
+
+/// Splits one line into pieces with a style each. Spaces are still inside the pieces.
+fn runs(text: str, base: u8) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let bold = false
+    let italic: u8 = 0
+    let n = text.len()
+    let i: u64 = 0
+    // Plain text not yet in `out` is `text[start..i]`.
+    let start: u64 = 0
+    loop {
+        // Where plain text ends and what replaces the characters up to `next`.
+        let next = i
+        let put: Option<Span> = .None
+        let style = if bold && base == S_BODY { S_BOLD } else { base }
+        if i < n {
+            let b = text.byte(i)
+            let after: u8 = if i + 1 < n { text.byte(i + 1) } else { ' ' }
+            let before: u8 = if i > 0 { text.byte(i - 1) } else { ' ' }
+            if b == '\\' && after < 128 && after != ' ' && !is_word(after) {
+                put = .Some(Span { text: text[i + 1..i + 2].clone(), style })
+                next = i + 2
+            } else if b == '`' {
+                let k = i
+                while k < n && text.byte(k) == b { k += 1 }
+                if find_at(text, text[i..k].clone(), k) is .Some(end) {
+                    put = .Some(Span { text: text[k..end].trim(), style: S_CODE })
+                    next = end + (k - i)
+                }
+            } else if b == '[' || (b == '!' && after == '[') {
+                let image = b == '!'
+                let open = if image { i + 2 } else { i + 1 }
+                if find_at(text, "](", open) is .Some(mid) && find_at(text, ")", mid + 2) is .Some(end) {
+                    let label = text[open..mid].clone()
+                    let target = text[mid + 2..end].trim().split(" ")[0].clone()
+                    // `[1](x)` is a link but `a[i] and (b)` never gets here: the brackets must touch.
+                    if image { put = .Some(Span { text: if label.is_empty() { "image ↗" } else { "image: $label ↗" }, style: S_LINK, url: move target }) } else {
+                        put = .Some(Span { text: label.replace("`", "").replace("**", ""), style: S_LINK, url: move target })
+                    }
+                    next = end + 1
+                }
+            } else if b == '<' {
+                if find_at(text, ">", i) is .Some(end) {
+                    let inner = text[i + 1..end].clone()
+                    let name = inner.replace("/", " ").trim().split(" ")[0].clone()
+                    if inner.starts_with("http://") || inner.starts_with("https://") {
+                        put = .Some(Span { text: inner.clone(), style: S_LINK, url: inner.clone() })
+                        next = end + 1
+                    } else if is_tag(std.text.ascii_lower_str(name)) {
+                        let src = attribute(inner, "src")
+                        put = .Some(if name == "img" && !src.is_empty() { Span { text: "image ↗", style: S_LINK, url: move src } } else { Span { text: "" } })
+                        next = end + 1
+                    }
+                }
+            } else if (b == '*' || b == '_' || b == '~') && after == b {
+                let mark = text[i..i + 2].clone()
+                let closes = if b == '~' { true } else { bold }
+                if closes || find_at(text, mark, i + 2) is .Some(_) {
+                    if b != '~' { bold = !bold }
+                    put = .Some(Span { text: "" })
+                    next = i + 2
+                }
+            } else if b == '*' || b == '_' {
+                // Inside a word an underscore is just part of a name.
+                let opens = italic == 0 && after != ' ' && !is_word(before) && find_at(text, text[i..i + 1].clone(), i + 1) is .Some(_)
+                let closes = italic == b && before != ' ' && !is_word(after)
+                if opens || closes {
+                    italic = if opens { b } else { 0 }
+                    put = .Some(Span { text: "" })
+                    next = i + 1
+                }
+            } else if b == 'h' && !is_word(before) && (text[i..n].starts_with("https://") || text[i..n].starts_with("http://")) {
+                let end = i
+                while end < n && !" <>\"`|\t".contains(text[end..next_char(text, end)].clone()) { end = next_char(text, end) }
+                while end > i && ".,;:!?*_'".contains(text[text.floor_char_boundary(end - 1)..end].clone()) { end -= 1 }
+                let link = text[i..end].clone()
+                if link.ends_with(")") && !link.contains("(") { end -= 1; link = text[i..end].clone() }
+                put = .Some(Span { text: link.clone(), style: S_LINK, url: move link })
+                next = end
+            } else if b == '&' {
+                for (name, char) in [("&lt;", "<"), ("&gt;", ">"), ("&amp;", "&"), ("&quot;", "\""), ("&nbsp;", " "), ("&#39;", "'")] {
+                    if text[i..n].starts_with(name) { put = .Some(Span { text: char.clone(), style }); next = i + name.len() }
+                }
+            }
+        }
+        if i >= n || put is .Some(_) {
+            // `bold` may just have changed; this text came before the mark.
+            if i > start { out.push(Span { text: text[start..i].clone(), style }) }
+            if move put is .Some(p) { if !p.text.is_empty() { out.push(move p) } }
+            if i >= n { break }
+            i = next
+            start = next
+        } else { i = next_char(text, i) }
+    }
+    out
+}
+
+fn next_char(text: str, at: u64) -> u64 {
+    let i = at + 1
+    while i < text.len() && !text.is_char_boundary(i) { i += 1 }
+    i
+}
+
+/// Cuts pieces into words; `gap` remembers the spaces between them.
+fn words(pieces: Vec<Span>) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let gap = false
+    for p in pieces {
+        let parts = p.text.replace("\t", " ").split(" ")
+        for i in 0..parts.len() {
+            if i > 0 { gap = true }
+            if parts[i].is_empty() { continue }
+            out.push(Span { text: parts[i].clone(), style: p.style, url: p.url.clone(), gap })
+            gap = false
+        }
+    }
+    out
+}
+
+/// Breaks words into lines of at most `width`, joining neighbours that look the same.
+fn wrap(all: Vec<Span>, width: f32) -> Vec<Vec<Span>> {
+    let lines: Vec<Vec<Span>> = []
+    let line: Vec<Span> = []
+    let x: f32 = 0.0
+    let i: u64 = 0
+    while i < all.len() {
+        // Pieces without a space between them, such as `code`s or a bold word's full stop, stay together.
+        let end = i + 1
+        while end < all.len() && !all[end].gap { end += 1 }
+        let w: f32 = 0.0
+        for k in i..end { w += text_w(all[k].text, all[k].style) + if all[k].style == S_CODE { 8.0 } else { 0.0 } }
+        if x > 0.0 && x + 4.0 + w > width {
+            lines.push(move line)
+            line = []
+            x = 0.0
+        }
+        for k in i..end {
+            let word = all[k].text.clone()
+            let room = if all[k].style == S_CODE { width - 8.0 } else { width }
+            // A word wider than a whole line, mostly an address, is cut where the line ends.
+            while w > width && text_w(word, all[k].style) > room {
+                let cut = word.len()
+                while cut > 1 && text_w(word[0..cut], all[k].style) > room { cut = word.floor_char_boundary(cut - 1) }
+                if cut == 0 { break }
+                if !line.is_empty() { lines.push(move line); line = [] }
+                x = 0.0
+                lines.push([Span { text: word[0..cut].clone(), style: all[k].style, url: all[k].url.clone() }])
+                word = word[cut..word.len()].clone()
+            }
+            // Pieces that belong together but do not fit together are split between them after all.
+            if w > width && !line.is_empty() && x + text_w(word, all[k].style) + 8.0 > width { lines.push(move line); line = []; x = 0.0 }
+            let gap = all[k].gap && !line.is_empty()
+            let last = line.len()
+            if last > 0 && line[last - 1].style == all[k].style && line[last - 1].url == all[k].url {
+                line[last - 1].text.push(if gap { " " } else { "" })
+                line[last - 1].text.push(word)
+            } else { line.push(Span { text: word.clone(), style: all[k].style, url: all[k].url.clone(), gap }) }
+            x += text_w(word, all[k].style) + (if gap { 4.0 } else { 0.0 }) + if all[k].style == S_CODE { 8.0 } else { 0.0 }
+        }
+        i = end
+    }
+    if !line.is_empty() { lines.push(move line) }
+    lines
+}
+
+/// Removes `<!-- -->`, which issue templates are full of.
+fn without_comments(text: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while find_at(text, "<!--", at) is .Some(from) {
+        out.push(text[at..from])
+        at = if find_at(text, "-->", from) is .Some(end) { end + 3 } else { text.len() }
+    }
+    out.push(text[at..text.len()])
+    out
+}
+
+fn push_gap(mut out: Vec<Line>) {
+    if out.is_empty() || out[out.len() - 1].spans.is_empty() && !out[out.len() - 1].code && !out[out.len() - 1].rule { return }
+    out.push(Line { h: 9.0 })
+}
+
+/// Code keeps its spaces; a line too long for the window goes on below rather than out of sight.
+fn push_code(mut out: Vec<Line>, text: str, width: f32) {
+    let max = std.num.max<u64>(((width - 24.0) / MONO_W).to_u64(), 10)
+    let rest = text.replace("\t", "    ")
+    loop {
+        let cut: u64 = 0
+        let n: u64 = 0
+        while cut < rest.len() && n < max { cut = next_char(rest, cut); n += 1 }
+        out.push(Line { h: 18.0, code: true, spans: [Span { text: rest[0..cut].clone(), style: S_CODE }] })
+        if cut >= rest.len() { break }
+        rest = rest[cut..rest.len()].clone()
+    }
+}
+
+pub fn layout(source: str, width: f32) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let fence = ""
+    let in_list = false
+    for raw in without_comments(source.replace("\r", "")).lines() {
+        let text = raw.trim()
+        if !fence.is_empty() {
+            if text.starts_with(fence) { fence = ""; push_gap(mut out) } else { push_code(mut out, raw, width) }
+            continue
+        }
+        if text.starts_with("```") || text.starts_with("~~~") {
+            fence = text[0..3].clone()
+            push_gap(mut out)
+            continue
+        }
+        if text.is_empty() { push_gap(mut out); continue }
+        let quote = false
+        while text.starts_with(">") { quote = true; text = text[1..text.len()].trim() }
+        if text.is_empty() { continue }
+        if text.starts_with("|") {
+            // The row of dashes under a table's heading.
+            if text.replace("|", "").replace("-", "").replace(":", "").trim().is_empty() { continue }
+            push_code(mut out, text, width)
+            continue
+        }
+        let bare = text.replace(" ", "")
+        if bare.len() >= 3 && (bare.replace("-", "").is_empty() || bare.replace("*", "").is_empty() || bare.replace("_", "").is_empty()) {
+            out.push(Line { h: 17.0, rule: true })
+            continue
+        }
+        let marks: u64 = 0
+        while marks < text.len() && text.byte(marks) == '#' { marks += 1 }
+        let heading = marks > 0 && marks <= 6 && marks < text.len() && text.byte(marks) == ' '
+        if heading { text = text[marks..text.len()].trim(); push_gap(mut out); in_list = false }
+
+        let lead: u64 = 0
+        while lead < raw.len() && (raw.byte(lead) == ' ' || raw.byte(lead) == '\t') { lead += 1 }
+        let level = std.num.min<u64>(lead / 2, 5).to_f32()
+        let indent: f32 = 0.0
+        let bullet = ""
+        if !heading {
+            let digits: u64 = 0
+            while digits < text.len() && digits < 4 && text.byte(digits) >= '0' && text.byte(digits) <= '9' { digits += 1 }
+            let skip: u64 = 0
+            if text.starts_with("- ") || text.starts_with("* ") || text.starts_with("+ ") { bullet = "•"; skip = 2
+            } else if digits > 0 && text[digits..text.len()].starts_with(". ") { bullet = text[0..digits + 1].clone(); skip = digits + 2 }
+            if skip > 0 {
+                in_list = true
+                text = text[skip..text.len()].trim()
+                if text.starts_with("[ ] ") { bullet = "☐"; text = text[4..text.len()].clone()
+                } else if text.starts_with("[x] ") || text.starts_with("[X] ") { bullet = "☑"; text = text[4..text.len()].clone() }
+                indent = level * 14.0 + 20.0
+            } else if lead == 0 { in_list = false } else if in_list { indent = level * 14.0 + 6.0 }
+        }
+        if quote { indent += 14.0 }
+        let first = true
+        for spans in wrap(words(runs(text, if heading { S_HEAD } else { S_BODY })), (width - indent) * 0.98) {
+            out.push(Line { h: if heading { 26.0 } else { 20.0 }, indent, quote, bullet: if first { bullet.clone() } else { "" }, spans: spans.clone() })
+            first = false
+        }
+    }
+    while !out.is_empty() && out[out.len() - 1].spans.is_empty() && !out[out.len() - 1].rule { let _ = out.pop() ?? Line { h: 0.0 } }
+    out
+}

@@ -1,0 +1,735 @@
+/// The changes of a pull request: fetching them, what shows, and the keys. The files stand where
+/// the sidebar was, so that code gets the rest of the window.
+namespace bunkai
+
+@derive(std.Json, std.Eq)
+pub struct FileDiff {
+    pub path: str
+    /// The path before a rename.
+    pub old: str = ""
+    pub status: str = ""
+    pub added: u64 = 0
+    pub deleted: u64 = 0
+    /// Empty when GitHub does not give one.
+    pub patch: str = ""
+}
+
+@derive(std.Json, std.Eq)
+pub struct Diff {
+    pub files: Vec<FileDiff> = []
+    /// Oldest first, and the newest one's id. Only for a whole pull request.
+    pub commits: Vec<Commit> = []
+    pub head: str = ""
+}
+
+@derive(std.Json, std.Eq)
+pub struct Commit { pub sha: str, pub title: str }
+
+/// All files as they were at a commit.
+@derive(std.Json)
+pub struct AllFiles { pub cut: bool = false, pub files: Vec<TreeFile> = [] }
+
+@derive(std.Json)
+pub struct TreeFile { pub path: str, pub sha: str, pub size: u64 = 0 }
+
+@derive(std.Json)
+struct Blob { text: str = "", binary: bool = false }
+
+/// A line of the file tree. `file` is its place in the tree's files, for a folder that of the
+/// first file in it.
+pub struct Entry { pub path: str, pub depth: u64, pub dir: bool, pub open: bool = false, pub file: u64 }
+
+/// One line of a patch; `kind` is its first letter: `@`, `+`, `-`, or a space.
+pub struct Code { pub kind: u8, pub text: str, pub old: u64 = 0, pub new: u64 = 0 }
+
+/// What fits on one line of the window: bytes `from` to `to` of line `line`, or else line
+/// `note` - 1 of the comments under it.
+pub struct Row { pub line: u64, pub from: u64 = 0, pub to: u64 = 0, pub note: u64 = 0 }
+
+/// So many bytes in one color; 0 is the usual one.
+pub struct Paint { pub len: u64, pub color: u32 }
+
+pub const FILES_W: f32 = 280.0
+const FILE_H: f32 = 42.0
+const CODE_H: f32 = 19.0
+const HUNK_H: f32 = 30.0
+const COMMIT_H: f32 = 28.0
+const ENTRY_H: f32 = 26.0
+
+pub struct Changes {
+    pub on: bool = false
+    pub repo: str = ""
+    pub n: u64 = 0
+    /// Whether closing goes back to the text of the pull request rather than to the list.
+    pub reader: bool = false
+    pub want: bool = false
+    /// What is being fetched, and what could not be: a job and an id.
+    pub pending: Set<str> = Set.new<str>()
+    pub failed: Set<str> = Set.new<str>()
+    pub commits: Vec<Commit> = []
+    pub newest: str = ""
+    /// 0 for all changes, else a place in `commits` plus one.
+    pub pick: u64 = 0
+    pub picks: ui.VList = no_list()
+    /// The changes of `pick`; `data_for` says whose they are.
+    pub data: Diff = Diff {}
+    pub data_for: str = ""
+    /// Whether all files show rather than the changed ones.
+    pub tree: bool = false
+    pub all: Vec<TreeFile> = []
+    pub all_for: str = ""
+    /// GitHub leaves files out of very large trees.
+    pub cut: bool = false
+    pub folders: Set<str> = Set.new<str>()
+    /// Changed files with their place in `data` plus one, and the folders they are in with 0.
+    pub marks: Map<str, u64> = Map.new<str, u64>()
+    pub entries: Vec<Entry> = []
+    pub at: u64 = 0
+    /// The file that shows. `last` outlives it, to find the same file in another commit.
+    pub shown: FileDiff = FileDiff { path: "" }
+    pub last: str = ""
+    pub blob: str = ""
+    pub blob_for: str = ""
+    /// Why there is no text.
+    pub why: str = ""
+    pub side_h: f32 = 0.0
+    /// The clone to search in.
+    pub root: str = ""
+    /// The cursor: a place in `lines`, a byte in its text, and the column `j` and `k` try to keep.
+    pub line: u64 = 0
+    pub col: u64 = 0
+    pub goal: u64 = 0
+    /// Whether to scroll to the cursor: 1 just enough, 2 with some lines above it.
+    pub follow: u64 = 0
+    /// The other end of the selection.
+    pub marked: bool = false
+    pub whole_lines: bool = false
+    pub mark_line: u64 = 0
+    pub mark_col: u64 = 0
+    /// The mouse button is down.
+    pub drag: bool = false
+    /// A number typed before a key.
+    pub count: u64 = 0
+    pub query: str = ""
+    /// Where the cursor was before the search.
+    pub from_line: u64 = 0
+    pub from_col: u64 = 0
+    /// Where to go once it is loaded, and where jumps came from.
+    pub aim: Option<Place> = .None
+    pub goal_word: str = ""
+    pub back: Vec<Place> = []
+    /// Places left by going back.
+    pub ahead: Vec<Place> = []
+    /// The name being searched for, and the places found when there are more.
+    pub looking: str = ""
+    pub want_look: bool = false
+    pub uses: bool = false
+    pub hits_on: bool = false
+    pub hits: Vec<Hit> = []
+    pub hit_at: u64 = 0
+    pub hit_name: str = ""
+    pub hits_title: str = ""
+    pub found: ui.VList = no_list()
+    pub file: u64 = 0
+    pub names: ui.VList = no_list()
+    pub lines: Vec<Code> = []
+    /// Colors for each of `lines`, empty until they are known.
+    pub paint: Vec<Vec<Paint>> = []
+    /// Counts what was shown, to tell late colors for something else apart.
+    pub gen: u64 = 0
+    pub unpainted: bool = false
+    pub rows: Vec<Row> = []
+    /// Comments on the code of all files, and those of this file laid out. `post` in there is a
+    /// place in `talk`, plus one.
+    pub talk: Vec<Comment> = []
+    /// What `talk` was made from, to see when that changes.
+    pub talk_from: str = ""
+    pub notes: Vec<Line> = []
+    /// Resolved discussions that are opened.
+    pub open: Set<u64> = Set.new<u64>()
+    /// Whether the rows have to be made again.
+    pub stale: bool = false
+    pub list: ui.VList = no_list()
+    /// Letters on a line, and in a line number.
+    pub cols: u64 = 0
+    pub digits: u64 = 1
+    pub width: f32 = 0.0
+    pub height: f32 = 0.0
+}
+
+pub fn read_diff(dir: str, n: u64) -> Diff needs { std.sys.Fs } { stored_diff(dir, "$n") ?? Diff {} }
+
+fn stored_diff(dir: str, name: str) -> Option<Diff> needs { std.sys.Fs } {
+    try { .Some(std.json.decode<Diff>(std.sys.Fs.read_text("$dir/$name.diff.json")?)?) } catch { _ => .None }
+}
+
+const FILE_JQ: str = "{path:.filename,old:(.previous_filename//\"\"),status,added:.additions,deleted:.deletions,patch:(.patch//\"\")}|tojson"
+// Larger files are no fun to read here, and slow to color.
+const MAX_FILE: u64 = 1_000_000
+
+/// shortcut: GitHub lists 3000 files at most, fetch the branch itself for anything larger
+priv fn fetch_diff(gh: str, dir: str, repo: str, n: u64) -> Result<str, str> needs { std.sys.Process, std.sys.Fs } {
+    let d = Diff {}
+    match fetch_files(gh, repo, "pulls/$n/files", ".[]|$FILE_JQ") { .Err(e) => return .Err(e.clone()), .Ok(files) => d.files = files.clone() }
+    match rest_lines(gh, repo, "pulls/$n/commits", ".[]|{sha,title:(.commit.message|split(\"\\n\")[0])}|tojson") {
+        .Err(e) => return .Err(e.clone())
+        .Ok(t) => for l in t.lines() {
+            if l.is_empty() { continue }
+            d.commits.push(std.json.decode<Commit>(l) catch { std.json.Bad { .. } => return .Err("GitHub's answer could not be read") })
+        }
+    }
+    if !d.commits.is_empty() { d.head = d.commits[d.commits.len() - 1].sha.clone() }
+    // GitHub lists the first 250 only, so the newest may not be among them.
+    if d.commits.len() >= 250 {
+        match rest_lines(gh, repo, "pulls/$n", ".head.sha") { .Err(e) => return .Err(e.clone()), .Ok(t) => d.head = t.trim().clone() }
+    }
+    keep("$dir/$n.diff.json", std.json.encode(d))
+}
+
+fn fetch_files(gh: str, repo: str, what: str, jq: str) -> Result<Vec<FileDiff>, str> needs { std.sys.Process } {
+    let out: Vec<FileDiff> = []
+    match rest_lines(gh, repo, what, jq) {
+        .Err(e) => return .Err(e.clone())
+        .Ok(t) => for l in t.lines() {
+            if l.is_empty() { continue }
+            out.push(std.json.decode<FileDiff>(l) catch { std.json.Bad { .. } => return .Err("GitHub's answer could not be read") })
+        }
+    }
+    .Ok(move out)
+}
+
+fn keep(path: str, text: str) -> Result<str, str> needs { std.sys.Fs } {
+    try { save(path, text)? } catch { std.sys.IoError { .. } => return .Err("Could not store $path") }
+    .Ok("")
+}
+
+/// Stores the changes of a commit, its files, or the text of one file. These never change.
+priv fn fetch_state(gh: str, dir: str, repo: str, job: str, id: str, root: str) -> Result<str, str> needs { std.sys.Process, std.sys.Fs } {
+    if id.is_empty() { return .Err("nothing to fetch") }
+    if job == "commit" {
+        return match fetch_files(gh, repo, "commits/$id", ".files[]|$FILE_JQ") { .Err(e) => .Err(e.clone()), .Ok(files) => keep("$dir/$id.diff.json", std.json.encode(Diff { files: files.clone() })) }
+    }
+    // The clone often has the file already, which saves half a second.
+    if job == "blob" && !root.is_empty() {
+        let outs = std.sys.run_batch([git(root, ["cat-file", "blob", id.clone()])], 1) catch { std.sys.IoError { .. } => return .Err("could not start git") }
+        if ok(outs[0]) { return keep_blob(dir, id, outs[0].stdout) }
+    }
+    let (host, owner, name) = parts(repo)
+    let args: Vec<str> = if job == "tree" {
+        ["api", "--hostname", host, "repos/$owner/$name/git/trees/$id?recursive=1", "--jq", "{cut:.truncated,files:[.tree[]|select(.type==\"blob\")|{path,sha,size}]}|tojson"]
+    } else { ["api", "--hostname", host, "-H", "Accept: application/vnd.github.raw+json", "repos/$owner/$name/git/blobs/$id"] }
+    match run_gh(gh, args) {
+        .Err(e) => .Err(e.clone())
+        .Ok(t) => if job == "tree" { keep("$dir/$id.tree.json", t) } else { keep_blob(dir, id, t) }
+    }
+}
+
+fn keep_blob(dir: str, id: str, t: str) -> Result<str, str> needs { std.sys.Fs } {
+    let binary = t.contains("\0") || t.contains("\u{fffd}")
+    keep("$dir/$id.blob.json", std.json.encode(Blob { binary, text: if binary { "" } else { t.clone() } }))
+}
+
+/// The two line numbers in `@@ -12,3 +14,5 @@ fn name`, and what follows them.
+fn hunk(l: str) -> (u64, u64, str) {
+    let p = l.split(" ")
+    if p.len() < 4 || !p[1].starts_with("-") || !p[2].starts_with("+") { return (1, 1, "") }
+    let a = p[1].replace("-", "").split(",")
+    let b = p[2].replace("+", "").split(",")
+    let old = std.num.parse_u64(a[0]) ?? 1
+    let new = std.num.parse_u64(b[0]) ?? 1
+    let head = "${p[0]} ${p[1]} ${p[2]} ${p[3]}".len()
+    (old, new, l[head..l.len()].trim())
+}
+
+pub fn parse_patch(patch: str) -> Vec<Code> {
+    let out: Vec<Code> = []
+    let old: u64 = 1
+    let new: u64 = 1
+    if patch.is_empty() { return out }
+    for raw in patch.split("\n") {
+        if raw.starts_with("@@") {
+            let (o, n, name) = hunk(raw)
+            old = o
+            new = n
+            out.push(Code { kind: '@', text: name, old, new })
+            continue
+        }
+        // `\ No newline at end of file`
+        if raw.starts_with("\\") { continue }
+        let kind: u8 = if raw.is_empty() { ' ' } else { raw.byte(0) }
+        let text = if raw.is_empty() { "" } else { clean(raw[1..raw.len()].clone()) }
+        out.push(Code { kind, text, old: if kind == '+' { 0 } else { old }, new: if kind == '-' { 0 } else { new } })
+        if kind != '+' { old += 1 }
+        if kind != '-' { new += 1 }
+    }
+    out
+}
+
+fn clean(line: str) -> str { line.replace("\t", "    ").replace("\r", "").replace("\0", " ") }
+
+/// A whole file with its changes in place.
+pub fn whole(text: str, patch: str) -> Vec<Code> {
+    let file = text.split("\n")
+    let count = if text.ends_with("\n") || text.is_empty() { file.len() - 1 } else { file.len() }
+    let out: Vec<Code> = []
+    let old: u64 = 1
+    let new: u64 = 1
+    for l in parse_patch(patch) {
+        if l.kind == '@' {
+            while new < l.new && new <= count { out.push(Code { kind: ' ', text: clean(file[new - 1]), old, new }); old += 1; new += 1 }
+            continue
+        }
+        if l.old > 0 { old = l.old + 1 }
+        if l.new > 0 { new = l.new + 1 }
+        out.push(Code { kind: l.kind, text: l.text.clone(), old: l.old, new: l.new })
+    }
+    while new <= count { out.push(Code { kind: ' ', text: clean(file[new - 1]), old, new }); old += 1; new += 1 }
+    out
+}
+
+/// The visible lines of the tree for files `from` to `to`, which share their first `skip` bytes.
+/// Folders come first.
+fn walk(files: Vec<TreeFile>, from: u64, to: u64, skip: u64, depth: u64, open: Set<str>, mut out: Vec<Entry>) {
+    let loose: Vec<u64> = []
+    let i = from
+    while i < to {
+        let path = files[i].path
+        let rest = path[skip..path.len()].clone()
+        let cut = rest.find("/") ?? rest.len()
+        if cut == rest.len() { loose.push(i); i += 1; continue }
+        let folder = path[0..skip + cut + 1].clone()
+        let end = i + 1
+        while end < to && files[end].path.starts_with(folder) { end += 1 }
+        let is_open = open.contains(folder)
+        let inner = folder.len()
+        out.push(Entry { path: folder.clone(), depth, dir: true, open: is_open, file: i })
+        if is_open { walk(files, i, end, inner, depth + 1, open, mut out) }
+        i = end
+    }
+    for f in loose { out.push(Entry { path: files[f].path.clone(), depth, dir: false, file: f }) }
+}
+
+/// Cuts lines that are too long into rows of at most `cols` letters.
+pub fn code_rows(lines: Vec<Code>, cols: u64) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for i in 0..lines.len() {
+        let t = lines[i].text
+        if t.len() <= cols || lines[i].kind == '@' { out.push(Row { line: i, from: 0, to: t.len() }); continue }
+        let from: u64 = 0
+        let at: u64 = 0
+        let n: u64 = 0
+        while at < t.len() {
+            if n == cols { out.push(Row { line: i, from, to: at }); from = at; n = 0 }
+            at = next_char(t, at)
+            n += 1
+        }
+        out.push(Row { line: i, from, to: t.len() })
+    }
+    out
+}
+
+/// The part of a line's colors that is on a row.
+pub fn cut_paint(paint: Vec<Paint>, from: u64, to: u64) -> Vec<Paint> {
+    let out: Vec<Paint> = []
+    let at: u64 = 0
+    for p in paint {
+        let a = std.num.max<u64>(at, from)
+        let b = std.num.min<u64>(at + p.len, to)
+        if b > a { out.push(Paint { len: b - a, color: p.color }) }
+        at += p.len
+    }
+    // Not known, or not for all of it.
+    let done = std.num.max<u64>(std.num.min<u64>(at, to), from)
+    if done < to { out.push(Paint { len: to - done, color: 0 }) }
+    out
+}
+
+/// Takes what was read from disk; the same as before changes nothing, else the file stays.
+pub fn Changes.take(mut d: Changes, move data: Diff) {
+    if data == d.data && !d.shown.path.is_empty() { return }
+    d.data = move data
+    if d.tree { d.link() } else { d.show_last() }
+}
+
+/// Takes the whole pull request, whose commits may have changed.
+pub fn Changes.take_all(mut d: Changes, move data: Diff) {
+    let was = if d.pick > 0 { d.commits[d.pick - 1].sha.clone() } else { "" }
+    let old = d.head()
+    d.commits = data.commits.clone()
+    d.newest = data.head.clone()
+    let gone = d.pick > 0
+    if gone { for i in 0..d.commits.len() { if d.commits[i].sha == was { d.pick = i + 1; gone = false } } }
+    if gone { d.pick = 0; d.blank() }
+    if d.head() != old { d.all_for = "" }
+    d.relist()
+    if d.pick == 0 { d.data_for = "all"; d.take(move data) }
+}
+
+fn Changes.head(d: Changes) -> str { if d.pick > 0 { d.commits[d.pick - 1].sha.clone() } else { d.newest.clone() } }
+
+pub fn Changes.busy(d: Changes) -> bool { d.pending.len() > 0 || !d.looking.is_empty() }
+
+/// Shows all changes for 0, else those of one commit.
+pub fn Changes.choose(mut d: Changes, at: u64) {
+    if at == d.pick || at > d.commits.len() || d.commits.len() < 2 { return }
+    d.pick = at
+    d.hits_on = false
+    d.data_for = ""
+    d.data = Diff {}
+    d.all_for = ""
+    d.all = []
+    d.entries = []
+    d.blank()
+    d.relist()
+    reveal(mut d.picks, at)
+}
+
+pub fn Changes.toggle_tree(mut d: Changes) {
+    d.tree = !d.tree
+    d.hits_on = false
+    d.blank()
+    if d.tree { d.link() } else { d.show_last() }
+}
+
+/// What has to be read or fetched for what is asked: jobs and their ids.
+pub fn Changes.missing(d: Changes) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let head = d.head()
+    if d.pick == 0 && d.data_for != "all" { out.push(("diff", "")) }
+    if d.pick > 0 && d.data_for != head { out.push(("commit", head.clone())) }
+    if d.tree && !head.is_empty() && d.all_for != head { out.push(("tree", head.clone())) }
+    if d.tree && !d.blob.is_empty() && d.blob_for != d.blob { out.push(("blob", d.blob.clone())) }
+    [(job.clone(), id.clone()) for (job, id) in out if !d.pending.contains("$job $id") && !d.failed.contains("$job $id")]
+}
+
+/// Takes what is on disk, if it is.
+pub fn Changes.load(mut d: Changes, dir: str, job: str, id: str) -> bool needs { std.sys.Fs } {
+    if job == "diff" { if stored_diff(dir, "${d.n}") is .Some(all) { d.take_all(all.clone()); return true }; return false }
+    if job == "commit" { if stored_diff(dir, id) is .Some(one) { d.data_for = id.clone(); d.take(one.clone()); return true }; return false }
+    if job == "tree" {
+        let t = try { std.json.decode<AllFiles>(std.sys.Fs.read_text("$dir/$id.tree.json")?)? } catch { _ => return false }
+        d.all_for = id.clone()
+        d.cut = t.cut
+        d.all = move t.files
+        d.link()
+        return true
+    }
+    let b = try { std.json.decode<Blob>(std.sys.Fs.read_text("$dir/$id.blob.json")?)? } catch { _ => return false }
+    d.blob_for = id.clone()
+    if b.binary { d.why = "This file is not text. b opens it in the browser" } else {
+        d.why = "This file is empty"
+        let patch = d.shown.patch.clone()
+        d.set_lines(whole(b.text, patch))
+    }
+    true
+}
+
+/// A job is done; `failed` ones are not asked for again until R.
+pub fn Changes.arrived(mut d: Changes, dir: str, job: str, id: str, failed: bool) needs { std.sys.Fs } {
+    let _ = d.pending.remove("$job $id")
+    let bad = failed
+    if !failed && job == "diff" { bad = !d.load(dir, job, id) } else if !failed {
+        for (j, i) in d.missing() { if j == job && i == id { bad = !d.load(dir, job, id) } }
+    }
+    if bad { let _ = d.failed.insert("$job $id") }
+}
+
+pub fn Changes.give_up(mut d: Changes) {
+    let all = d.pending.clone()
+    d.pending = Set.new<str>()
+    d.looking = ""
+    d.failed = d.failed.union(all)
+}
+
+/// Opens a line of the list: a file, or a folder of the tree.
+pub fn Changes.open_at(mut d: Changes, at: u64) {
+    d.hits_on = false
+    d.leave()
+    if !d.tree { d.show(at); return }
+    d.go_to(at)
+    if at >= d.entries.len() || !d.entries[at].dir { return }
+    let folder = d.entries[at].path.clone()
+    if !d.folders.remove(folder) { let _ = d.folders.insert(folder) }
+    d.grow()
+}
+
+/// Moves through the tree; files show on the way.
+fn Changes.go_to(mut d: Changes, at: u64) {
+    if at >= d.entries.len() { return }
+    d.at = at
+    reveal(mut d.names, at)
+    if d.entries[at].dir || d.entries[at].path == d.shown.path { return }
+    let f = d.entries[at].file
+    let path = d.all[f].path.clone()
+    let k = d.marks.get(path) ?? 0
+    let file = if k > 0 { d.data.files[k - 1].clone() } else { FileDiff { path: path.clone() } }
+    d.put(move file)
+    if d.all[f].size > MAX_FILE { d.why = "This file is too large to show here. b opens it in the browser" } else { d.blob = d.all[f].sha.clone() }
+}
+
+fn Changes.grow(mut d: Changes) {
+    let out: Vec<Entry> = []
+    walk(d.all, 0, d.all.len(), 0, 0, d.folders, mut out)
+    d.entries = move out
+    d.relist()
+}
+
+/// Marks the changes in the tree, opens their folders and shows the last file, or a changed one.
+fn Changes.link(mut d: Changes) {
+    d.blank()
+    if d.all_for.is_empty() || d.all_for != d.head() || d.data_for.is_empty() { return }
+    d.marks = Map.new<str, u64>()
+    let paths: Vec<str> = [f.path.clone() for f in d.data.files]
+    for i in 0..paths.len() {
+        let path = paths[i].clone()
+        for k in 0..path.len() { if path.byte(k) == '/' { d.marks.insert(path[0..k + 1].clone(), 0) } }
+        d.marks.insert(path.clone(), i + 1)
+    }
+    if !d.last.is_empty() { paths.push(d.last.clone()) }
+    for path in paths { for k in 0..path.len() { if path.byte(k) == '/' { let _ = d.folders.insert(path[0..k + 1].clone()) } } }
+    d.grow()
+    let to: Option<u64> = .None
+    for i in 0..d.entries.len() {
+        let e = d.entries[i]
+        if e.dir { continue }
+        if e.path == d.last { to = .Some(i); break }
+        if to is .None && d.marks.contains(e.path) { to = .Some(i) }
+    }
+    if to is .Some(i) { d.go_to(i) }
+}
+
+fn Changes.show_last(mut d: Changes) {
+    let at: u64 = 0
+    for i in 0..d.data.files.len() { if d.data.files[i].path == d.last { at = i } }
+    d.file = at
+    d.relist()
+    d.show(at)
+}
+
+/// Makes the lists of commits and files for the room there is.
+fn Changes.relist(mut d: Changes) {
+    let (files, picks) = (d.names.offset(), d.picks.offset())
+    d.picks = list_of([COMMIT_H for _ in 0..d.commits.len() + 1], d.picks_h())
+    let _ = d.picks.scroll_to(picks)
+    let room = d.side_h - d.picks_h()
+    d.names = if d.tree { list_of([ENTRY_H for _ in d.entries], room) } else { list_of([FILE_H for _ in d.data.files], room) }
+    let _ = d.names.scroll_to(files)
+}
+
+/// One commit is the same as all changes, so there is nothing to pick then.
+pub fn Changes.picks_h(d: Changes) -> f32 { if d.commits.len() < 2 { 0.0 } else { std.num.min<f32>((d.commits.len() + 1).to_f32(), 7.5) * COMMIT_H } }
+
+/// Nothing shows until the next file.
+fn Changes.blank(mut d: Changes) { let last = d.last.clone(); d.put(FileDiff { path: "" }); d.last = move last }
+
+fn Changes.put(mut d: Changes, move f: FileDiff) {
+    d.last = f.path.clone()
+    d.shown = move f
+    d.blob = ""
+    d.blob_for = ""
+    d.why = ""
+    d.set_lines([])
+}
+
+fn Changes.set_lines(mut d: Changes, move lines: Vec<Code>) {
+    // The rows of the last file must not point into this one; `resize` makes new ones.
+    d.rows = []
+    d.notes = []
+    d.list = no_list()
+    d.cols = 0
+    d.gen += 1
+    d.lines = move lines
+    d.paint = [[] for _ in d.lines]
+    d.unpainted = is_code(d.shown.path) && !d.lines.is_empty()
+    let top: u64 = 1
+    for l in d.lines { top = std.num.max<u64>(top, std.num.max<u64>(l.old, l.new)) }
+    d.digits = "$top".len()
+    d.marked = false
+    d.count = 0
+    d.goal = 0
+    d.col = 0
+    d.line = 0
+    // A whole file starts at its first change, a diff at its first line.
+    for i in 0..d.lines.len() { if d.lines[i].kind != '@' && (!d.tree || d.lines[i].kind != ' ') { d.line = i; break } }
+    d.follow = if d.tree && d.line > 0 { 2 } else { 0 }
+    d.take_aim()
+    d.to_word()
+}
+
+pub fn Changes.show(mut d: Changes, at: u64) {
+    if at >= d.data.files.len() { d.blank(); return }
+    d.file = at
+    let f = d.data.files[at].clone()
+    let lines = parse_patch(f.patch)
+    d.put(move f)
+    d.set_lines(move lines)
+    reveal(mut d.names, at)
+}
+
+/// Prose and lock files would be colored at random.
+fn is_code(path: str) -> bool {
+    let low = std.text.ascii_lower_str(path)
+    for end in [".md", ".txt", ".lock", ".rst", ".csv", ".svg", "license"] { if low.ends_with(end) { return false } }
+    true
+}
+
+pub fn Changes.gutter(d: Changes, code_w: f32) -> f32 { (d.digits * 2 + 5).to_f32() * code_w }
+
+/// Breaks the lines again when the room for them changed.
+pub fn Changes.resize(mut d: Changes, w: f32, h: f32, code_w: f32) {
+    let height = h - TITLE_H - FOOT_H - 3.0 * GAP - 40.0
+    let cols = (std.num.max<f32>(w - FILES_W - 2.0 * GAP - d.gutter(code_w) - 12.0, 200.0) / code_w).to_u64()
+    if cols == d.cols && height == d.height && !d.stale { d.settle(); return }
+    d.stale = false
+    if height != d.height {
+        d.side_h = h - TITLE_H - 2.0 * GAP - 32.0 - TABS_H - 24.0
+        d.relist()
+        let at = if d.tree { d.at } else { d.file }
+        reveal(mut d.names, at)
+        let pick = d.pick
+        reveal(mut d.picks, pick)
+    }
+    // A new file starts at the top; a new size keeps the line that was there.
+    let first = if d.cols == 0 || d.rows.is_empty() { 0 } else { d.rows[std.num.min<u64>(d.list.shown().anchor, d.rows.len() - 1)].line }
+    d.height = height
+    d.cols = cols
+    d.rows = code_rows(d.lines, cols)
+    d.add_notes(std.num.min<f32>(cols.to_f32() * code_w, 720.0) - 32.0)
+    d.list = list_of([if r.note > 0 { d.notes[r.note - 1].h } else if d.lines[r.line].kind == '@' { HUNK_H } else { CODE_H } for r in d.rows], height)
+    for r in 0..d.rows.len() {
+        if first > 0 && d.rows[r].line == first { let top = d.list.rows.top(r); let _ = d.list.scroll_to(top); break }
+    }
+    d.settle()
+}
+
+/// Comments on code out of everything that was said.
+pub fn Changes.take_talk(mut d: Changes, all: Vec<Comment>) {
+    let talk: Vec<Comment> = [c.clone() for c in all if c.topic > 0 && !c.path.is_empty()]
+    if talk == d.talk { return }
+    d.talk = move talk
+    d.stale = true
+}
+
+pub fn Changes.unfold(mut d: Changes, topic: u64) {
+    if !d.open.remove(topic) { let _ = d.open.insert(topic) }
+    d.stale = true
+}
+
+/// How many discussions about a file are not resolved.
+pub fn Changes.waiting(d: Changes, path: str) -> u64 {
+    if d.pick > 0 { return 0 }
+    let seen: Vec<u64> = []
+    for c in d.talk { if c.path == path && !c.resolved && !seen.contains(c.topic) { seen.push(c.topic) } }
+    seen.len()
+}
+
+/// The line a comment is about. None when that is not in the patch.
+fn Changes.line_of(d: Changes, c: Comment) -> Option<u64> {
+    if c.line == 0 { return .None }
+    for i in 0..d.lines.len() {
+        let l = d.lines[i]
+        if l.kind != '@' && (if c.left { l.old } else { l.new }) == c.line { return .Some(i) }
+    }
+    .None
+}
+
+/// Puts the comments on this file between the rows: under their line, or on top without one.
+fn Changes.add_notes(mut d: Changes, width: f32) {
+    d.notes = []
+    // Their line numbers are those of all changes together.
+    if d.pick > 0 { return }
+    let path = d.shown.path.clone()
+    let topics: Vec<u64> = []
+    for c in d.talk { if c.path == path && !topics.contains(c.topic) { topics.push(c.topic) } }
+    if topics.is_empty() { return }
+    // For each discussion its line plus one, 0 for the top, and its part of `notes`.
+    let spots: Vec<(u64, u64, u64)> = []
+    for t in topics {
+        let from = d.notes.len()
+        let spot: u64 = 0
+        let first = true
+        for i in 0..d.talk.len() {
+            let c = d.talk[i].clone()
+            if c.topic != t { continue }
+            if first { if d.line_of(c) is .Some(at) { spot = at + 1 } }
+            d.notes.push(Line { h: 36.0, post: i + 1 })
+            if c.resolved && !d.open.contains(t) { break }
+            d.notes.append_move(layout(c.body, width))
+            first = false
+        }
+        d.notes.push(Line { h: 10.0 })
+        spots.push((spot, from, d.notes.len()))
+    }
+    let out: Vec<Row> = []
+    for (spot, from, to) in spots { if spot == 0 { for k in from..to { out.push(Row { line: 0, note: k + 1 }) } } }
+    for r in 0..d.rows.len() {
+        let row = d.rows[r].clone()
+        let line = row.line
+        out.push(move row)
+        if r + 1 < d.rows.len() && d.rows[r + 1].line == line { continue }
+        for (spot, from, to) in spots { if spot == line + 1 { for k in from..to { out.push(Row { line, note: k + 1 }) } } }
+    }
+    d.rows = move out
+}
+
+/// The code to find colors for, once for each file that is shown.
+pub fn Changes.to_paint(mut d: Changes) -> Option<str> {
+    if !d.unpainted { return .None }
+    d.unpainted = false
+    .Some(std.text.join([l.text.clone() for l in d.lines], "\n"))
+}
+
+/// Takes `gen`, the first line's place, and `len color` pairs for each line.
+pub fn Changes.painted(mut d: Changes, text: str) {
+    let ls = text.split("\n")
+    if ls.len() < 3 || ls[0] != "${d.gen}" { return }
+    let from = std.num.parse_u64(ls[1]) ?? 0
+    for k in 2..ls.len() {
+        let line = from + k - 2
+        if line >= d.paint.len() { return }
+        let p = ls[k].split(" ")
+        let got: Vec<Paint> = []
+        let i: u64 = 0
+        while i + 1 < p.len() {
+            got.push(Paint { len: std.num.parse_u64(p[i]) ?? 0, color: (std.num.parse_u64(p[i + 1]) ?? 0).to_u32() })
+            i += 2
+        }
+        // Pieces that do not add up to the line would cut through a letter.
+        let sum: u64 = 0
+        for g in got { sum += g.len }
+        if sum == d.lines[line].text.len() { d.paint[line] = move got }
+    }
+}
+
+pub fn State.open_diff(mut s: State, n: u64) {
+    let gen = s.diff.gen
+    let reader = s.iss.open > 0
+    let root = if s.selected() is .Some(t) { t.root.clone() } else { "" }
+    // The keys for comments and the browser go by the open pull request.
+    s.read(n)
+    if s.iss.open != n { return }
+    s.diff = Changes { on: true, repo: s.iss.repo.clone(), n, reader, root, want: true, gen: gen + 1 }
+}
+
+pub fn State.close_diff(mut s: State) {
+    if !s.diff.on { return }
+    s.diff.on = false
+    s.diff.gen += 1
+    if !s.diff.reader { s.iss.open = 0 }
+}
+
+/// The back button: unlike Escape it does not first undo a search or a selection.
+pub fn State.leave_diff(mut s: State) {
+    s.mode = .Normal
+    s.note = ""
+    s.prefix = 0
+    s.close_diff()
+}
+
+/// The web page for what shows.
+fn Changes.page(d: Changes) -> str {
+    if d.tree && !d.shown.path.is_empty() {
+        return "https://${d.repo}/blob/${d.head()}/${d.shown.path.replace("%", "%25").replace(" ", "%20").replace("#", "%23").replace("?", "%3F")}"
+    }
+    if d.pick > 0 { "https://${d.repo}/pull/${d.n}/commits/${d.head()}" } else { "https://${d.repo}/pull/${d.n}/files" }
+}

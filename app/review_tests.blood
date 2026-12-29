@@ -1,0 +1,141 @@
+namespace bunkai
+
+priv fn mine(mut s: State, keys: str, text: str) {
+    for i in 0..keys.len() - 1 { let _ = s.press(keys.byte(i).to_u32()) }
+    let .AskPr(p) = s.press(keys.byte(keys.len() - 1).to_u32()) else { assert false; return }
+    let job = p.job.clone()
+    job[0] = "pr-draft"
+    job.push(text.clone())
+    s.review.put(job)
+    s.diff.take_talk(s.review.talk("me", s.diff.newest))
+    s.diff.resize(1160.0, 700.0, 7.2)
+}
+
+test "comments wait in the review: added, changed in place, removed, and shown under their line" {
+    let s = on_code()
+    s.review = Review { repo: "github.com/o/a", n: 3 }
+    assert s.press('a') is .AskPr(p) && p.kind == "note" && p.text.is_empty()
+    mine(mut s, "ggja", "one")
+    mine(mut s, "gg3jVja", "two lines")
+    assert s.review.commit == "c2" && s.review.notes.len() == 2 && s.review.notes[0].line == "2" && !s.review.notes[1].start_line.is_empty()
+    assert s.diff.waiting("src/a.rs") == 2 && s.diff.rows.any({ r => r.note > 0 })
+    // The same place opens the same comment, also from the last line of a longer one.
+    s.diff.marked = false
+    typed(mut s, "ggj")
+    assert s.press('a') is .AskPr(p) && p.text == "one"
+    mine(mut s, "ggja", "better")
+    assert s.review.notes.len() == 2 && s.review.notes[0].body == "better"
+    assert s.edit_note(1) is .AskPr(p) && p.text == "two lines" && p.job[8] == s.review.notes[1].start_line
+    assert s.edit_note(9) is .Nothing
+
+    let w = ui.Scene.open<Msg>(1024, 1160.0, 700.0)
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    // `x` asks first, and only where there is something.
+    typed(mut s, "ggj")
+    let _ = s.press('x')
+    assert s.mode is .Confirm { .. }
+    assert s.press('n') is .Nothing && s.diff.on
+    let _ = s.press('x')
+    let .Job(j) = s.press('y') else { assert false; return }
+    s.review.put(j)
+    assert s.review.notes.len() == 1 && s.review.notes[0].body == "two lines"
+    typed(mut s, "gg")
+    assert s.press('x') is .Nothing && s.mode is .Normal && s.note.contains("No comment")
+
+    // New commits: what is there stays, on top of the file, and nothing with other line numbers joins it.
+    s.diff.newest = "c3"
+    assert s.press('a') is .Nothing && s.note.contains("New commits")
+    let t = s.review.talk("me", "c3")
+    assert t[0].line == 0 && t[0].outdated && t[0].draft == 1
+}
+
+test "r submits: from the code and the list, not for issues, and only a comment on your own PR" {
+    let s = on_code()
+    s.review = Review { repo: "github.com/o/a", n: 3, commit: "c2", notes: [Note { path: "src/a.rs", side: "RIGHT", line: "2", body: "x" }] }
+    assert s.press('r') is .AskPr(p) && p.kind == "review" && std.text.join(p.job, " ") == "pr-review github.com/o/a 3" && p.info.contains("your 1 comment")
+    s = on_pulls()
+    assert s.press('r') is .AskPr(p) && p.job[2] == "4" && !p.info.contains("Submits")
+    s.iss.index.me = "ann"
+    assert s.press('r') is .AskPr(p) && p.kind == "own"
+    s.send(["pr-review", "github.com/o/a", "4"])
+    assert s.press('r') is .Nothing && s.note.contains("Still")
+    s = on_issues()
+    assert s.press('r') is .Nothing
+
+    let none = Review {}
+    let some = Review { commit: "c1", notes: [Note { path: "a", side: "RIGHT", line: "2", body: "x" }] }
+    assert review_job(none, ["pr-review", "r", "4", "COMMENT", " "], "c2", "/p") is .Err(_)
+    assert review_job(none, ["pr-review", "r", "4", "REQUEST_CHANGES", ""], "c2", "/p") is .Err(_)
+    assert review_job(none, ["pr-review", "r", "4", "APPROVE", ""], "c2", "/p") is .Ok(j) && std.text.join(j, " ") == "pr-review r 4 APPROVE c2  /p"
+    // The verdict is on the commit that was read.
+    assert review_job(some, ["pr-review", "r", "4", "COMMENT", ""], "c2", "/p") is .Ok(j) && j[4] == "c1"
+}
+
+test "a review goes out in one piece and is only forgotten once it is posted" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bunkai")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = sh(tmp.path(), "pwd -P")?
+        std.sys.Fs.write("$dir/gh", std.bytes.of_str("#!/bin/sh\nd=$$(dirname \"$$0\")\ncase \"$$*\" in *POST*) printf '%s|' \"$$@\" > \"$$d/sent\"; cp \"$$d/my reviews/r.json.send\" \"$$d/body\"; [ -e \"$$d/refuse\" ] && { echo 'gh: only one pending review' >&2; exit 1; }; exit 0;; *) exit 1;; esac\n"))?
+        let _ = sh(dir, "chmod +x gh; touch refuse")?
+        let path = "$dir/my reviews/r.json"
+        let r = Review { repo: "github.com/o/a", n: 3, commit: "c2", notes: [
+            Note { path: "a \"b\".rs", side: "RIGHT", line: "6", start_side: "LEFT", start_line: "5", body: "say \"hi\"\n\ttwo é" }
+            Note { path: "c.rs", side: "LEFT", line: "1", body: "why" }
+        ] }
+        assert store_review(path, r) && read_review(path, "github.com/o/a", 3) is .Ok(b) && b == r
+        let job: Vec<str> = ["pr-review", "github.com/o/a", "3", "REQUEST_CHANGES", "c2", "not yet", path.clone()]
+        let bad = web("$dir/gh", "$dir/c", job, 1)
+        assert bad.failed && bad.note.contains("pending review") && read_review(path, "", 0) is .Ok(b) && b == r
+        let _ = sh(dir, "rm refuse")?
+        let done = web("$dir/gh", "$dir/c", job, 1)
+        assert !done.failed && done.job == "review" && done.note == "Requested changes on #3"
+        assert !std.sys.Fs.exists(path)? && !std.sys.Fs.exists("$path.send")?
+        assert std.sys.Fs.read_text("$dir/sent")?.contains("|POST|repos/o/a/pulls/3/reviews|--input|")
+        // Another program agrees that it is JSON with everything in its place.
+        assert sh(dir, "jq -r '[.commit_id,.event,.body,.comments[0].path,.comments[0].line,.comments[0].start_line,.comments[0].start_side,.comments[0].body,(.comments[1]|has(\"start_line\"))]|map(tostring)|join(\"|\")' body")? == "c2|REQUEST_CHANGES|not yet|a \"b\".rs|6|5|LEFT|say \"hi\"\n\ttwo é|false"
+        // A copy that cannot be read is no empty review: it is neither sent nor written over.
+        std.sys.Fs.write(path, std.bytes.of_str("{broken"))?
+        assert read_review(path, "", 0) is .Err(_) && web("$dir/gh", "$dir/c", job, 1).failed
+        assert std.sys.Fs.read_text(path)? == "{broken"
+    }
+}
+
+test "⌘O opens the PR that was just made, once it is fetched" {
+    let s = loaded()
+    for t in mut s.trees { t.repo = "github.com/o/${t.project}" }
+    s.select_path("/a/two")
+    let w = ui.Scene.open<Msg>(1024, 1160.0, 700.0)
+    let shell = ui.FakeShell {}
+    let go = ui.Input.Key { key: .Char { ch: 'o' }, mods: ui.Mods { cmd: true } }
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    w.input_with(mut s, go.clone(), draw, test_on)
+    assert s.tab() == 0
+    let trees = s.trees.clone()
+    // The answer comes with the next key, so that the window has the new binding.
+    s.take_report(std.json.encode(Report { message: "Created https://github.com/o/a/pull/12", trees: move trees, pr: "https://github.com/o/a/pull/12", pr_from: "/a/two" }))
+    assert s.made == 12 && s.note.contains("⌘O")
+    w.input_with(mut s, .Key { key: .Char { ch: 'G' }, mods: ui.Mods {} }, draw, test_on)
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    w.input_with(mut s, go.clone(), draw, test_on)
+    assert s.tab() == 2 && s.selected() is .Some(t) && t.path == "/a/two" && s.opening == 12 && s.iss.want_sync
+    s.arrive(false)
+    assert s.opening == 12 && s.iss.open == 0
+    let index = Index { me: "me", issues: [pull(12, Pull { head: "two" })] }
+    s.iss.load(move index)
+    s.arrive(true)
+    assert s.iss.open == 12 && s.opening == 0
+    // Going elsewhere in the meantime wins, and a PR that never comes is said so.
+    s.open_made()
+    s.show_tab(1)
+    s.arrive(false)
+    assert s.opening == 0 && s.iss.open == 0
+    s.open_made()
+    s.iss.load(Index {})
+    s.arrive(true)
+    assert s.opening == 0 && s.note.contains("#12")
+    // Without the worktree there is no project to show it in.
+    s.take_report(std.json.encode(Report { message: "", trees: [] }))
+    assert s.made == 0
+}

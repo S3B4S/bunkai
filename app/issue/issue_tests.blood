@@ -1,0 +1,224 @@
+namespace bunkai
+
+priv fn issue(n: u64, title: str, updated: u64) -> Issue {
+    Issue { n, title: title.clone(), author: "ann", updated, labels: [Label { name: "bug", color: "d73a4a" }] }
+}
+
+priv fn on_issues() -> State {
+    let s = loaded()
+    for t in mut s.trees { t.repo = "github.com/o/${t.project}" }
+    s.issues = true
+    s.iss.resize(650.0, 480.0)
+    let index = Index { me: "me", issues: [issue(3, "Third thing", 30), issue(2, "Crash in join", 20), issue(1, "First", 10)] }
+    index.issues[1].people.push("me")
+    s.iss.switch("github.com/o/a", move index, Choices { labels: [Label { name: "bug" }, Label { name: "docs" }], people: ["ann", "me"] })
+    s
+}
+
+test "gt switches tabs, and the issue keys leave worktrees alone" {
+    let s = loaded()
+    let _ = s.press('g')
+    let _ = s.press('t')
+    assert s.issues && s.iss.want_sync
+    let _ = s.press('d')
+    let _ = s.press('d')
+    assert s.mode is .Normal && s.press('p') is .Nothing && s.press('V') is .Nothing && s.visual.is_empty()
+    let _ = s.press('g')
+    let _ = s.press('t')
+    assert s.issues && s.iss.pulls
+    let _ = s.press('g')
+    let _ = s.press('t')
+    assert !s.issues
+}
+
+test "issues: views, search, reading and going back" {
+    let s = on_issues()
+    assert s.iss.rows.len() == 3 && s.iss.count(1) == 1
+    let _ = s.press('2')
+    assert s.iss.rows.len() == 1 && s.iss.current() is .Some(i) && i.n == 2
+    let _ = s.press('1')
+    let _ = s.press('/')
+    s.input("CRASH bug")
+    assert s.iss.rows.len() == 1
+    let _ = s.enter()
+    let _ = s.enter()
+    assert s.iss.open == 2
+    let _ = s.escape()
+    assert s.iss.open == 0 && s.iss.filter == "CRASH bug"
+    let _ = s.escape()
+    assert s.iss.rows.len() == 3 && s.escape() is .Hide
+    s.read(3)
+    let _ = s.press('n')
+    assert s.iss.open == 2
+}
+
+test "issues: news keeps the cursor on its issue" {
+    let s = on_issues()
+    let _ = s.press('j')
+    let index = s.iss.index.clone()
+    index.issues.insert(0, issue(9, "New", 99))?
+    s.iss.load(move index)
+    assert s.iss.current() is .Some(i) && i.n == 2
+}
+
+test "issues: closing asks first; labels and people change at once and queue in order" {
+    let s = on_issues()
+    let _ = s.press('x')
+    assert s.mode is .Confirm { .. }
+    assert s.press('y') is .Job(j) && std.text.join(j, " ") == "close github.com/o/a 3"
+    let _ = s.press('t')
+    assert s.iss.offers(false)[0].0 == "bug"
+    s.input("doc")
+    let _ = s.enter()
+    assert s.iss.current() is .Some(i) && i.labels.len() == 2
+    let _ = s.enter()
+    let _ = s.escape()
+    let _ = s.press('a')
+    s.toggle("me")
+    let sent: Vec<str> = []
+    loop { if s.iss.next_job() is .Some(j) { sent.push(std.text.join(j, " ")); s.iss.busy = "" } else { break } }
+    assert sent[0] == "label github.com/o/a 3 docs" && sent[1] == "unlabel github.com/o/a 3 docs" && sent[2] == "assign github.com/o/a 3 me"
+    // The project's own refresh comes after the changes.
+    assert sent[3] == "issues github.com/o/a"
+}
+
+test "issues: a comment names where it goes, and a worktree starts from the title" {
+    let s = on_issues()
+    assert s.press('c') is .AskPr(p) && p.title.is_empty() && p.head == "Comment on o/a #3" && std.text.join(p.job, " ") == "comment github.com/o/a 3"
+    let _ = s.press('w')
+    assert s.mode is .NewBranch && s.branch == "3-third-thing"
+    assert s.enter() is .Job(j) && j[0] == "add" && j[1] == "/a" && j[2] == "3-third-thing"
+    let made: Vec<Tree> = [sample("a", "one"), Tree { path: "/a-3-third-thing", ..sample("a", "3-third-thing") }]
+    s.take_report(std.json.encode(Report { message: "", trees: move made }))
+    assert !s.issues && s.selected() is .Some(t) && t.branch == "3-third-thing"
+    assert slug(issue(7, "Fix: `foo_bar` doesn't work — with a very long title that goes on and on", 1)) == "7-fix-foo-bar-doesn-t-work-with-a-very-long"
+}
+
+test "only web addresses leave the app" {
+    assert safe_url("https://x.y") == "https://x.y" && safe_url("/o/r/issues/1") == "https://github.com/o/r/issues/1"
+    for bad in ["file:///Applications/Calculator.app", "-a", "//x", "x-apple.systempreferences:", "../x", ""] { assert safe_url(bad).is_empty() }
+}
+
+test "a full load drops what is gone, a sync keeps what was closed here" {
+    let x = Index { gen: 1, issues: [Issue { gen: 1, ..issue(1, "gone", 1) }, Issue { gen: 1, ..issue(2, "stays", 2) }] }
+    x.take(Issue { closed: true, ..issue(5, "never seen", 5) })
+    assert x.issues.len() == 2
+    x.gen = 2
+    x.take(issue(2, "stays", 3))
+    x.take(Issue { closed: true, ..issue(2, "stays", 4) })
+    x.finish(100)
+    assert x.issues.len() == 1 && x.issues[0].closed && x.open_count() == 0
+}
+
+/// Stands in for GitHub's program: writes down its arguments, answers the queries from files.
+priv const FAKE: str = "#!/bin/sh\nd=$$(dirname \"$$0\")\nprintf '%s|' \"$$@\" >>\"$$d/calls\"; echo >>\"$$d/calls\"\ncase \"$$*\" in\n*issue*comment*--body=boom*) echo 'no rights' >&2; exit 1;;\n*'graphql'*'issue(number'*) cat \"$$d/thread\";;\n*graphql*after=c1*) cat \"$$d/page2\";;\n*graphql*filterBy*) cat \"$$d/since\";;\n*graphql*) cat \"$$d/page1\";;\n*/labels*) echo '{\"name\":\"a, b\",\"color\":\"ff0000\"}';;\n*/assignees*) echo ann;;\nesac\n"
+
+test "fetching: pages, then only news; comments; and changes with awkward text" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bunkai")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = sh(tmp.path(), "pwd -P")?
+        std.sys.Fs.write("$dir/gh", std.bytes.of_str(FAKE))?
+        let _ = sh(dir, "chmod +x gh")?
+        let one = std.json.encode(issue(1, "One", 10))
+        let two = std.json.encode(issue(2, "Two", 20))
+        let shut = std.json.encode(Issue { closed: true, ..issue(1, "One", 30) })
+        std.sys.Fs.write("$dir/page1", std.bytes.of_str("{\"me\":\"me\",\"total\":2,\"next\":\"c1\",\"newest\":\"T20\",\"found\":[{\"issue\":$two,\"body\":\"text 2\"}]}"))?
+        std.sys.Fs.write("$dir/page2", std.bytes.of_str("{\"me\":\"me\",\"total\":2,\"next\":\"\",\"newest\":\"T10\",\"found\":[{\"issue\":$one,\"body\":\"text 1\"}]}"))?
+        std.sys.Fs.write("$dir/since", std.bytes.of_str("{\"me\":\"me\",\"total\":1,\"next\":\"\",\"newest\":\"T30\",\"found\":[{\"issue\":$shut,\"body\":\"text 1\"}]}"))?
+        std.sys.Fs.write("$dir/thread", std.bytes.of_str("{\"issue\":$two,\"body\":\"text 2\",\"next\":\"\",\"comments\":[{\"author\":\"bob\",\"face\":\"\",\"created\":5,\"body\":\"hi\"}]}"))?
+        let gh = "$dir/gh"
+        let c = "$dir/cache"
+        let repo = "github.com/o/r"
+        let first = web(gh, c, ["issues", repo.clone()], 100)
+        assert first.more && read_index(c).issues.len() == 1 && read_thread(c, 2).body == "text 2"
+        assert !web(gh, c, ["issues", repo.clone()], 100).more
+        assert read_index(c).since == "T20" && read_index(c).issues.len() == 2 && read_index(c).issues[0].n == 2
+        assert !web(gh, c, ["issues", repo.clone()], 100).more
+        assert read_index(c).since == "T30" && read_index(c).open_count() == 1 && read_index(c).issues[0].closed
+
+        assert !web(gh, c, ["thread", repo.clone(), "2"], 100).failed
+        assert read_thread(c, 2).loaded && read_thread(c, 2).comments[0].author == "bob"
+        // A sync must not lose comments that were already here.
+        let _ = web(gh, c, ["issues", repo.clone()], 100)
+        assert read_thread(c, 2).comments.len() == 1
+        assert !web(gh, c, ["choices", repo.clone()], 100).failed && read_choices(c).labels[0].name == "a, b" && read_choices(c).people[0] == "ann"
+
+        let _ = sh(dir, "rm calls")?
+        assert web(gh, c, ["comment", repo.clone(), "2", "-x \"q\"\n\n@ann, ok"], 100).note == "Commented on #2"
+        let _ = web(gh, c, ["label", repo.clone(), "2", "a, \"b\""], 100)
+        let _ = web(gh, c, ["close", repo.clone(), "2"], 100)
+        let calls = sh(dir, "grep -v graphql calls | grep -v '^ *login'")?
+        assert calls.contains("issue|comment|2|--repo=github.com/o/r|--body=-x \"q\"\n\n@ann, ok|")
+        assert calls.contains("issue|edit|2|--repo=github.com/o/r|--add-label=\"a, \"\"b\"\"\"|")
+        assert calls.contains("issue|close|2|--repo=github.com/o/r|")
+        let bad = web(gh, c, ["comment", repo.clone(), "2", "boom"], 100)
+        assert bad.failed && bad.note == "GitHub: no rights"
+        assert web("$dir/none", c, ["issues", repo.clone()], 100).note.contains("brew install gh")
+    }
+}
+
+test "the wheel scrolls issues, a click opens one, and both tabs draw" {
+    let s = on_issues()
+    let many: Vec<Issue> = [issue(n + 1, "Issue $n", 1000 - n) for n in 0..500]
+    s.iss.load(Index { me: "me", issues: move many })
+    let w = ui.Scene.open<Msg>(512, 1160.0, 700.0)
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let top = TITLE_H + 1.0 + GAP + SEARCH_H + GAP
+    w.input_with(mut s, .Wheel { x: SIDE_W + 300.0, y: top + 60.0, dy: 480.0 }, draw, test_on)
+    assert s.iss.list.shown().anchor > 5
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Down { x: SIDE_W + 300.0, y: top + 20.0 }, draw, test_on)
+    w.input_with(mut s, .Up { x: SIDE_W + 300.0, y: top + 20.0 }, draw, test_on)
+    assert s.iss.open > 5
+    s.iss.set_thread(Thread { n: s.iss.open, body: "# Hi\n- [x] a `b` [c](https://d.e)\n> q\n\n```\nx\n```\n---", comments: [Comment { author: "bob", body: "ok" }] })
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let _ = s.press('t')
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Commit { text: "do" }, draw, test_on)
+    assert s.mode is .Choose { .. }
+}
+
+test "cmd+L finds a project by name, and cmd+shift+J/K walk the views in both tabs" {
+    let s = loaded()
+    let w = ui.Scene.open<Msg>(256, 1160.0, 700.0)
+    let shell = ui.FakeShell {}
+    let cmd = ui.Mods { cmd: true }
+    let both = ui.Mods { cmd: true, shift: true }
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    s.filter = "one"
+    for i in [ui.Input.Key { key: .Char { ch: 'l' }, mods: cmd }, .Commit { text: "B" }, .Key { key: .Enter }] {
+        w.input_with(mut s, i, draw, test_on)
+        let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    }
+    assert s.mode is .Normal && s.filter.is_empty() && s.selected() is .Some(t) && t.project == "b"
+    // Also from inside the search field, where plain letters are text.
+    let _ = s.press('/')
+    w.input_with(mut s, .Key { key: .Char { ch: 'J' }, mods: both }, draw, test_on)
+    assert s.filter == "easy rebase" && s.mode is .Normal
+    w.input_with(mut s, .Key { key: .Char { ch: 'k' }, mods: both }, draw, test_on)
+    assert s.filter.is_empty()
+    s.browse(false)
+    assert s.filter.is_empty()
+
+    // Escape changes nothing; a name nobody has goes nowhere; arrows choose.
+    s.go_project("/b/three")
+    s.find_project()
+    s.input("zzz")
+    let _ = s.enter()
+    assert s.mode is .Projects
+    let _ = s.escape()
+    assert s.mode is .Normal && s.selected() is .Some(t) && t.project == "b"
+    s.find_project()
+    s.next_choice(false)
+    let _ = s.enter()
+    assert s.selected() is .Some(t) && t.project == "a"
+
+    s = on_issues()
+    s.read(3)
+    s.browse(true)
+    assert s.iss.view == 1 && s.iss.open == 0
+    for _ in 0..5 { s.browse(true) }
+    assert s.iss.view == 3
+}

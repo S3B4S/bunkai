@@ -1,0 +1,404 @@
+namespace bunkai
+
+/// `tray.m`.
+extern service Native {
+    fn start() -> i32 = "bunkai_start"
+    fn menu(text: [u8]) = "bunkai_menu"
+    fn job(text: [u8]) = "bunkai_job"
+    fn ask_pr(text: [u8]) = "bunkai_ask_pr"
+    fn forget(text: [u8]) = "bunkai_forget"
+    fn face_get(text: [u8]) = "bunkai_face_get"
+    fn face_pixels(path: [u8], mut rgba: [u8]) -> i32 = "bunkai_face_pixels"
+    fn resource(name: [u8], mut path: [u8]) -> u64 = "bunkai_resource"
+    fn paint(text: [u8]) = "bunkai_paint"
+    fn next_len() -> u64 = "bunkai_next_len"
+    fn next(mut buf: [u8]) -> u64 = "bunkai_next"
+    fn copy(text: [u8]) = "bunkai_copy"
+    fn hide() = "bunkai_hide"
+    fn front() = "bunkai_front"
+    fn terminals() = "bunkai_terminals"
+    fn pick(kind: [u8]) = "bunkai_pick"
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, Native } {
+        let args = std.os.args()
+        // Jobs run in a child of this same program; Finder may add arguments that start with `-`.
+        if !args.is_empty() && !args[0].starts_with("-") {
+            let answer = if is_web(args[0]) && args.len() > 1 {
+                std.json.encode(web("gh", cache_dir(args[1]), args, (std.time.wall_ns() / 1_000_000_000).to_u64()))
+            } else { std.json.encode(work(args)) }
+            try { std.sys.Stdio.write_out(answer)? } catch { std.sys.IoError { .. } => return 1 }
+            return 0
+        }
+        run_app()
+    }
+}
+
+fn run_app() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, ui.WindowHost, Native } {
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    r.set_quit_policy(.Explicit)
+    let s = State {}
+    let running = true
+    while running {
+        running = r.next(mut s,
+            { s, mut sh =>
+                sh.window_with(ui.app.MAIN, "Bunkai", ui.app.WindowSpec { kind: .Standard {
+                    initial_size: ui.app.Size.new(1160.0, 700.0)
+                    min: .Some(ui.app.Size.new(1060.0, 520.0))
+                    close: .Ask
+                    visible: s.visible
+                } })
+                sh.on_close(Msg.Close)
+                sh.on_change { info => Msg.Resized { info } }
+                sh.every("refresh", std.time.seconds(300), Msg.Refresh)
+                if s.fd >= 0 { sh.fd(s.fd, Msg.Native) }
+            },
+            { _id, s, mut v => draw(s, mut v) },
+            { mut s, move m, mut cmds => on(mut s, move m, mut cmds) },
+        )
+        if s.fd < 0 {
+            let host = r.window_handle(ui.app.MAIN)
+            if host == 0 { return 2 }
+            s.fd = Native.start()
+            if s.fd < 0 { return 2 }
+            let _ = ui.WindowHost.set_dock_icon_visible(host, 0)
+            Native.menu(s.menu())
+            start_job(mut s, ["scan"])
+            if load_config().terminal.is_empty() { settings(mut s) }
+            let font: Vec<u8> = Vec.filled(1024, 0)
+            let n = Native.resource(std.bytes.of_str("GeistMono-Regular.ttf"), mut font)
+            let path = std.text.from_utf8(font[0..n].to_vec()) catch { std.Malformed { .. } => "" }
+            let _ = r.with_window(ui.app.MAIN) { mut w => if !path.is_empty() && w.font(ui.FACE_USER, path, 0) {
+                // Joined letters would show `->` and `??` as something the code does not say.
+                let _ = w.font_features(ui.FACE_USER, "-liga,-calt,-dlig,-clig")
+                s.code_face = ui.FACE_USER
+                s.code_w = 7.2
+            } }
+            r.wake_now()
+        }
+        if load_faces(mut r, mut s) { r.invalidate_all(); r.wake_now() }
+    }
+    0
+}
+
+fn start_job(mut s: State, job: Vec<str>) needs { Native } {
+    if !s.busy.is_empty() { s.note = "Still busy, try again in a moment"; return }
+    s.busy = busy_label(job[0])
+    Native.job("job\0${std.text.join(job, "\0")}")
+}
+
+fn show(mut s: State) needs { Native } {
+    if s.visible { Native.front() }
+    s.visible = true
+    if s.busy.is_empty() { start_job(mut s, ["scan"]) }
+}
+
+fn hide(mut s: State) needs { Native } {
+    s.visible = false
+    Native.hide()
+}
+
+/// Opens the settings; the terminals to choose from follow as a message.
+fn settings(mut s: State) needs { std.sys.Fs, std.sys.Env, Native } {
+    s.open_settings(load_config())
+    Native.terminals()
+}
+
+fn save_settings(mut s: State, terminal: str, roots: Vec<str>) needs { std.sys.Fs, std.sys.Env, Native } {
+    if !store_settings(config_path(), terminal, roots, std.sys.Env.var("HOME") ?? "") { s.note = "Could not change ${config_path()}"; return }
+    if !s.saved(terminal, roots) { return }
+    if s.busy.is_empty() { start_job(mut s, ["scan"]) } else { s.want_scan = true }
+}
+
+/// The user pointed at a folder with projects.
+fn add_root(mut s: State, path: str) needs { std.sys.Fs, std.sys.Env, Native } {
+    let usual = parse_config("", std.sys.Env.var("HOME") ?? "").roots[0].clone()
+    let there = try { std.sys.Fs.exists(usual)? } catch { std.sys.IoError { .. } => true }
+    if s.add_root(path, if there { "" } else { usual }) is .Save(terminal, roots) { save_settings(mut s, terminal, roots) }
+}
+
+fn on(mut s: State, move m: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Native } {
+    let todo: Do = match m {
+        .Key { ch } => s.press(ch)
+        .Half { down } => { s.half(down); .Nothing }
+        .Web { pulls } => s.web(pulls)
+        .Tab { at } => { s.show_tab(at); .Nothing }
+        .Read { n } => { s.read(n); .Nothing }
+        .Link { url } => { let u = safe_url(url); if u.is_empty() { s.note = "Not a web address: $url"; .Nothing } else { .Visit(move u) } }
+        .Wheel { dy } => { s.wheel(dy); .Nothing }
+        .Find => { s.find_project(); .Nothing }
+        .Settings => .Settings
+        .Setting { at } => { s.set_at = at; s.choose_setting() }
+        .DropRoot { at } => s.drop_root(at)
+        .View { down } => { s.browse(down); .Nothing }
+        .Next { down } => { s.next_choice(down); .Nothing }
+        .Toggle { name } => { s.toggle(name); .Nothing }
+        .Draft { at } => s.edit_note(at)
+        .Made => { s.open_made(); .Nothing }
+        .Unfold { topic } => { s.diff.unfold(topic); .Nothing }
+        .Point { x, y, go, drag } => { s.point(x, y, go, drag); .Nothing }
+        .Release => { s.diff.drag = false; .Nothing }
+        .Leave => { s.leave_diff(); .Nothing }
+        .Back => { s.diff.travel(true); .Nothing }
+        .Ahead => { s.diff.travel(false); .Nothing }
+        .Hit { at } => { s.diff.open_hit(at); .Nothing }
+        .WheelHits { dy } => { let _ = s.diff.found.scroll_by(dy); .Nothing }
+        .File { at } => { s.diff.open_at(at); .Nothing }
+        .Commit { at } => { s.diff.pick_commit(at); .Nothing }
+        .WheelCommits { dy } => { let _ = s.diff.picks.scroll_by(dy); .Nothing }
+        .WheelFiles { dy } => { let _ = s.diff.names.scroll_by(dy); .Nothing }
+        .Enter => s.enter()
+        .Escape => s.escape()
+        .Pick { path } => { s.select_path(path); .Nothing }
+        .Project { path } => { s.go_project(path); .Nothing }
+        .Act { ch } => s.act(ch)
+        .Input { text } => { s.input(text); .Nothing }
+        .Refresh => { s.iss.want_sync = true; if s.busy.is_empty() { .Job(["scan"]) } else { .Nothing } }
+        .Close => .Hide
+        .Resized { info } => { s.w = info.w; s.h = info.h; s.focused = info.focused; .Nothing }
+        .Native => { native(mut s, mut cmds); .Nothing }
+    }
+    match todo {
+        .Nothing => ()
+        .Job(job) => run(mut s, job)
+        .Visit(url) => if !opens([url.clone()]) { s.note = "Could not open $url" }
+        .Copy(text) => Native.copy(text)
+        .AskPr(p) => Native.ask_pr("${p.head}\0${p.info}\0${p.title}\0${p.text}\0${p.kind}\0${std.text.join(p.job, "\0")}")
+        .Hide => hide(mut s)
+        .Quit => cmds.quit()
+        .Settings => settings(mut s)
+        .Save(terminal, roots) => save_settings(mut s, terminal, roots)
+        .Pick(kind) => Native.pick(kind)
+        .Browse(url) => if opens([url.clone()]) { hide(mut s) } else { s.note = "Could not open $url" }
+        .Open(path) => {
+            let app = load_config().terminal
+            if app.is_empty() { settings(mut s)
+            } else if !opens(["-a", app.clone(), path.clone()]) { s.note = "Could not open ${app_name(app)}; choose another terminal with ⌘,"
+            } else { hide(mut s) }
+        }
+    }
+    drive_issues(mut s)
+    focus_input(s, mut cmds)
+}
+
+/// Brings the Issues or PRs tab in line with what is selected: stored data at once, news when it comes.
+fn drive_issues(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, Native } {
+    s.now = (std.time.wall_ns() / 1_000_000_000).to_u64()
+    if s.issues {
+        s.iss.resize(s.w - SIDE_W - DETAIL_W - 2.0 * GAP, list_room(s))
+        if s.selected() is .Some(t) && t.repo != s.iss.repo {
+            let dir = s.iss.dir(t.repo)
+            s.iss.switch(t.repo, read_index(dir), read_choices(dir))
+        }
+        s.arrive(false)
+        let n = s.iss.open
+        if n > 0 && s.iss.thread.n != n {
+            s.iss.set_thread(read_thread(s.iss.dir(s.iss.repo), n))
+            s.iss.want_thread = true
+        }
+        let current = if n > 0 { n } else if s.iss.current() is .Some(i) { i.n } else { 0 }
+        if s.iss.pulls && current > 0 && (s.review.n != current || s.review.repo != s.iss.repo) {
+            s.review = stored_review(mut s, s.iss.repo, current) ?? Review { repo: s.iss.repo.clone(), n: current }
+            s.review_rev += 1
+        }
+        // Beside the other web jobs: reading should not wait for a long sync.
+        if n > 0 && s.iss.want_thread && !s.iss.reading {
+            s.iss.want_thread = false
+            s.iss.reading = true
+            Native.job("web\0${s.iss.job("thread")}\0${s.iss.repo}\0$n")
+        }
+    }
+    if !s.issues { s.opening = 0 }
+    if s.diff.on {
+        if s.diff.n != s.iss.open || s.diff.repo != s.iss.repo { s.close_diff() }
+        let dir = s.iss.dir(s.diff.repo)
+        // What one brings can need the next: a tree has the file to show.
+        for _ in 0..3 {
+            for (job, id) in s.diff.missing() { if !s.diff.load(dir, job, id) && s.diff.pending.len() < 4 { ask_diff(mut s, job, id) } }
+        }
+        if s.diff.want { s.diff.want = false; ask_diff(mut s, "diff", "") }
+        if s.diff.want_look {
+            s.diff.want_look = false
+            Native.job("web\0pr-look\0${s.diff.repo}\0${s.diff.n}\0${s.diff.looking}\0${s.diff.root}\0${s.diff.head()}")
+        }
+        let from = "${s.iss.thread_rev} ${s.review_rev} ${s.diff.newest}"
+        if s.diff.talk_from != from {
+            s.diff.talk_from = move from
+            let all = s.iss.thread.comments.clone()
+            all.append_move(s.review.talk(s.iss.index.me, s.diff.newest))
+            s.diff.take_talk(all)
+        }
+        s.diff.resize(s.w, s.h, s.code_w)
+        if s.diff.to_paint() is .Some(text) { Native.paint("${s.diff.gen}\0$text") }
+    }
+    // Changes already made here still go out when the other tab shows.
+    if s.issues || !s.iss.queue.is_empty() {
+        if s.iss.next_job() is .Some(job) { Native.job("web\0${std.text.join(job, "\0")}") }
+    }
+    if !s.parked.queue.is_empty() && s.parked.next_job() is .Some(job) { Native.job("web\0${std.text.join(job, "\0")}") }
+}
+
+/// Runs a job that a key or a dialog asked for.
+fn run(mut s: State, job: Vec<str>) needs { std.sys.Fs, std.sys.Env, Native } {
+    if job[0] == "pr-draft" { change_review(mut s, job); return }
+    if job[0] == "pr-review" {
+        let n = std.num.parse_u64(job[2]) ?? 0
+        let .Some(r) = stored_review(mut s, job[1], n) else { return }
+        let seen = if s.diff.on && s.diff.n == n && s.diff.repo == job[1] { s.diff.newest.clone() } else { "" }
+        match review_job(r, job, seen, review_path(job[1], n)) { .Ok(j) => s.send(j.clone()), .Err(e) => s.note = e.clone() }
+        return
+    }
+    if is_web(job[0]) { s.send(job.clone()) } else { start_job(mut s, job) }
+}
+
+fn stored_review(mut s: State, repo: str, n: u64) -> Option<Review> needs { std.sys.Fs, std.sys.Env } {
+    match read_review(review_path(repo, n), repo, n) { .Ok(r) => .Some(r.clone()), .Err(e) => { s.note = e.clone(); .None } }
+}
+
+/// Adds, changes or removes one comment of a review, which need not be the one on show.
+fn change_review(mut s: State, job: Vec<str>) needs { std.sys.Fs, std.sys.Env, Native } {
+    if job.len() < 9 { return }
+    let n = std.num.parse_u64(job[2]) ?? 0
+    let .Some(r) = stored_review(mut s, job[1], n) else { return }
+    r.put(job)
+    if !store_review(review_path(job[1], n), r) { s.note = "Could not store your comment in ${review_path(job[1], n)}"; return }
+    // The dialog can let go of its copy now that this one is stored.
+    Native.forget("pr-note\0${std.text.join(job[1..9].to_vec(), "\0")}")
+    s.note = if r.notes.is_empty() { "Your review has no comments left" } else { "Your review has ${r.size()}. r submits it" }
+    if s.review.n == n && s.review.repo == job[1] { s.review = move r; s.review_rev += 1; s.diff.marked = false }
+}
+
+fn ask_diff(mut s: State, job: str, id: str) needs { Native } {
+    if s.diff.pending.insert("$job $id") { Native.job("web\0pr-$job\0${s.diff.repo}\0${s.diff.n}\0$id\0${s.diff.root}") }
+}
+
+/// A web job is done: takes in what it stored, also when the other tab shows by now.
+fn web_done(mut s: State, text: str) needs { std.sys.Fs, std.sys.Env, Native } {
+    let r = std.json.decode<WebReport>(text) catch {
+        std.json.Bad { .. } => {
+            // It did not say whose it was.
+            s.diff.give_up(); s.iss.busy = ""; s.iss.reading = false; s.parked.busy = ""; s.parked.reading = false
+            s.note = "The GitHub job stopped unexpectedly"
+            return
+        }
+    }
+    let other = r.pulls != s.iss.pulls
+    if other { s.swap() }
+    take_web(mut s, r)
+    if other { s.swap() }
+}
+
+fn take_web(mut s: State, r: WebReport) needs { std.sys.Fs, std.sys.Env, Native } {
+    if r.job == "look" {
+        if !s.diff.on || r.n != s.diff.n || r.repo != s.diff.repo { return }
+        if r.failed { s.diff.looking = ""; s.note = r.note.clone() } else { s.found(r.key, r.hits) }
+        return
+    }
+    let all: Vec<str> = ["diff", "commit", "tree", "blob"]
+    if all.contains(r.job) {
+        if !r.note.is_empty() { s.note = r.note.clone() }
+        // Asked for again if another one was opened meanwhile.
+        if s.diff.on && r.n == s.diff.n && r.repo == s.diff.repo { s.diff.arrived(s.iss.dir(r.repo), r.job, r.key, r.failed) }
+        return
+    }
+    if r.job == "thread" { s.iss.reading = false } else { s.iss.busy = "" }
+    if !r.note.is_empty() { s.note = r.note.clone() }
+    if r.job == "comment" && !r.failed { Native.forget("${s.iss.job("comment")}\0${r.repo}\0${r.n}") }
+    if r.job == "note" && !r.failed {
+        Native.forget(r.key)
+        s.diff.marked = false
+        // Posted by itself, so it no longer waits for the review.
+        let job = r.key.split("\0")
+        if stored_review(mut s, r.repo, r.n) is .Some(kept) && kept.at(job[4], job[5..9].to_vec()) is .Some(_) { change_review(mut s, job); s.note = r.note.clone() }
+    }
+    if r.job == "review" {
+        if !r.failed { Native.forget("pr-review\0${r.repo}\0${r.n}") }
+        // Read again when it is needed.
+        if s.review.n == r.n { s.review = Review {} }
+    }
+    if r.repo != s.iss.repo { return }
+    let dir = s.iss.dir(r.repo)
+    if r.job == "choices" { s.iss.choices = read_choices(dir); return }
+    if r.n > 0 && r.n == s.iss.open { s.iss.set_thread(read_thread(dir, r.n)) }
+    if r.job == "thread" { return }
+    if r.job == "issues" { s.iss.want_sync = s.iss.want_sync || r.more }
+    // With more changes waiting, the stored issues do not have those yet and would undo them.
+    if s.iss.queue.is_empty() { s.iss.load(read_index(dir)) }
+    if r.job == "issues" && r.pulls { if r.failed { s.opening = 0 } else { s.arrive(!s.iss.want_sync) } }
+}
+
+/// Loads the avatars of the people on screen that are not loaded yet; true when any was.
+fn load_faces(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State) -> bool needs { std.sys.Fs, std.sys.Env, ui.WindowHost, Native } {
+    let any = false
+    for (login, url) in s.faces() {
+        if s.faces.contains(login) {
+            // The window holds 256 images at most; the least recently seen make room.
+            if s.faces.shift_remove(login) is .Some(id) { s.faces.insert(login.clone(), id) }
+            continue
+        }
+        if s.asked.contains(login) || !url.starts_with("https://") { continue }
+        let path = "${cache_dir("faces")}/${login.replace("/", "_")}"
+        let rgba: Vec<u8> = Vec.filled(64 * 64 * 4, 0)
+        if Native.face_pixels(std.bytes.of_str(path), mut rgba) == 0 {
+            let _ = s.asked.insert(login.clone())
+            try { std.sys.Fs.make_dir_all(cache_dir("faces"))? } catch { std.sys.IoError { .. } => () }
+            Native.face_get("$login\0$url\0$path")
+            continue
+        }
+        let old = ui.ImageId.none()
+        if s.faces.len() >= 200 {
+            let first = s.faces.keys_view()[0].clone()
+            if s.faces.shift_remove(first) is .Some(id) { old = id }
+        }
+        let id = ui.ImageId.none()
+        let _ = r.with_window(ui.app.MAIN) { mut w => id = w.replace_image(old, rgba, 64, 64) }
+        if !id.is_none() { s.faces.insert(login.clone(), id); any = true } else { let _ = s.asked.insert(login.clone()) }
+    }
+    any
+}
+
+/// Whether macOS's `open` managed to open it.
+fn opens(args: Vec<str>) -> bool needs { std.sys.Process } {
+    let c = std.sys.command("open")
+    c.args = args.clone()
+    try { std.sys.run_batch([c], 1)?[0].status is .Code(0) } catch { std.sys.IoError { .. } => false }
+}
+
+/// Handles everything `tray.m` queued.
+fn native(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, Native } {
+    loop {
+        let n = Native.next_len()
+        if n == 0 { break }
+        let buf: Vec<u8> = Vec.filled(n, 0)
+        let _ = Native.next(mut buf)
+        let text = std.text.from_utf8(buf) catch { std.Malformed { .. } => continue }
+        let cut = text.find("\n") ?? 0
+        let kind = text[0..cut].clone()
+        let body = text[cut + 1..text.len()].clone()
+        if kind == "job" {
+            s.take_report(body)
+            Native.menu(s.menu())
+            if s.want_scan { s.want_scan = false; start_job(mut s, ["scan"]) }
+        }
+        if kind == "hotkey" { if s.visible && s.focused { hide(mut s) } else { show(mut s) } }
+        if kind == "show" {
+            s.visual = ""
+            s.filter = ""
+            s.mode = .Normal
+            s.close_diff()
+            s.select_path(body)
+            show(mut s)
+        }
+        if kind == "run" { run(mut s, body.split("\0")) }
+        if kind == "web" { web_done(mut s, body) }
+        if kind == "paint" { s.diff.painted(body) }
+        if kind == "face" { let _ = s.asked.remove(body) }
+        if kind == "settings" { settings(mut s); show(mut s) }
+        if kind == "terminals" { s.take_terminals(body) }
+        if kind == "terminal" { save_settings(mut s, body, s.roots.clone()) }
+        if kind == "root" { add_root(mut s, body) }
+        if kind == "quit" { cmds.quit() }
+    }
+}

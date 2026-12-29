@@ -1,0 +1,167 @@
+/// A review of a pull request: comments on lines are kept on this Mac until they are submitted
+/// together, with a verdict.
+namespace bunkai
+
+/// `line`, and `start_line` for a comment on more lines, are as `Changes.comment_place` gives them.
+@derive(std.Json, std.Eq)
+pub struct Note { pub path: str, pub side: str, pub line: str, pub start_side: str = "", pub start_line: str = "", pub body: str }
+
+@derive(std.Json, std.Eq)
+pub struct Review {
+    pub repo: str = ""
+    pub n: u64 = 0
+    /// The commit whose lines the comments count.
+    pub commit: str = ""
+    pub notes: Vec<Note> = []
+}
+
+/// Not among the caches: this is the only copy of what was written.
+fn review_path(repo: str, n: u64) -> str needs { std.sys.Env } {
+    std.path.join(std.sys.Env.var("HOME") ?? "", "Library/Application Support/bunkai/reviews/${repo.replace("/", "__")}__$n.json")
+}
+
+fn read_review(path: str, repo: str, n: u64) -> Result<Review, str> needs { std.sys.Fs } {
+    try {
+        if !std.sys.Fs.exists(path)? { return .Ok(Review { repo: repo.clone(), n }) }
+        .Ok(std.json.decode<Review>(std.sys.Fs.read_text(path)?)?)
+    } catch { _ => .Err("Could not read the review stored in $path") }
+}
+
+fn store_review(path: str, r: Review) -> bool needs { std.sys.Fs } {
+    try {
+        if !r.notes.is_empty() { save(path, std.json.encode(r))? } else if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Takes a `pr-draft` job: repository, number, commit, the comment's place and its text. One
+/// comment for each place; an empty text removes it.
+pub fn Review.put(mut r: Review, a: Vec<str>) {
+    if a.len() < 9 { return }
+    let new = Note { path: a[4].clone(), side: a[5].clone(), line: a[6].clone(), start_side: a[7].clone(), start_line: a[8].clone(), body: if a.len() > 9 { a[9].clone() } else { "" } }
+    if r.notes.is_empty() { r.commit = a[3].clone() }
+    let gone = new.body.trim().is_empty()
+    for i in 0..r.notes.len() {
+        let o = r.notes[i].clone()
+        if o.path != new.path || o.side != new.side || o.line != new.line || o.start_line != new.start_line { continue }
+        if gone { let _ = r.notes.remove(i) ?? o } else { r.notes[i] = move new }
+        return
+    }
+    if !gone { r.notes.push(move new) }
+}
+
+/// The comment at a place. Without a selection the last line of a longer one will do.
+fn Review.at(r: Review, path: str, p: Vec<str>) -> Option<u64> {
+    for i in 0..r.notes.len() {
+        let o = r.notes[i]
+        if o.path == path && o.side == p[0] && o.line == p[1] && (p[3].is_empty() || o.start_line == p[3]) { return .Some(i) }
+    }
+    .None
+}
+
+/// The comments as they show between the code. Lines of another commit are not those on screen,
+/// so then they stand on top of the file.
+fn Review.talk(r: Review, me: str, newest: str) -> Vec<Comment> {
+    let same = r.commit == newest
+    [Comment {
+        author: me.clone(), body: r.notes[i].body.clone(), path: r.notes[i].path.clone()
+        line: if same { std.num.parse_u64(r.notes[i].line) ?? 0 } else { 0 }
+        left: r.notes[i].side == "LEFT", outdated: !same, topic: 1_000_000 + i, draft: i + 1
+    } for i in 0..r.notes.len()]
+}
+
+/// `3 comments`.
+pub fn Review.size(r: Review) -> str { if r.notes.len() == 1 { "1 comment" } else { "${r.notes.len()} comments" } }
+
+/// The dialog for comment `i`, which changes it or, once emptied, removes it.
+pub fn State.edit_note(s: State, i: u64) -> Do {
+    if i >= s.review.notes.len() { return .Nothing }
+    let o = s.review.notes[i]
+    s.note_dialog([o.path.clone(), o.side.clone(), o.line.clone(), o.start_side.clone(), o.start_line.clone()], s.review.commit, o.body)
+}
+
+fn State.note_dialog(s: State, p: Vec<str>, commit: str, text: str) -> Do {
+    let name = p[0].split("/")
+    let lines = if p[4].is_empty() { p[2].clone() } else { "${p[4]}–${p[2]}" }
+    .AskPr(PrAsk {
+        job: ["pr-note", s.diff.repo.clone(), "${s.diff.n}", commit.clone(), p[0].clone(), p[1].clone(), p[2].clone(), p[3].clone(), p[4].clone()]
+        title: "", kind: "note", text: text.clone(), head: "Comment on ${name[name.len() - 1]}:$lines"
+        info: "Your review keeps it on this Mac until you submit that with r. Comment now posts it on #${s.diff.n} right away, as ${s.iss.index.me}.${if text.is_empty() { "" } else { " Without text it is removed." }}"
+    })
+}
+
+fn State.ask_note(mut s: State) -> Do {
+    match s.diff.comment_place() {
+        .Err(e) => { s.note = e.clone(); .Nothing }
+        .Ok(p) => {
+            if s.review.commit != s.diff.newest && !s.review.notes.is_empty() { s.note = "New commits came in since you began this review. Submit it first: r"; return .Nothing }
+            if s.review.at(s.diff.shown.path, p) is .Some(i) { return s.edit_note(i) }
+            s.note_dialog([s.diff.shown.path.clone(), p[0].clone(), p[1].clone(), p[2].clone(), p[3].clone()], s.diff.newest, "")
+        }
+    }
+}
+
+/// `x`: takes the comment on the cursor's line out of the review.
+fn State.ask_drop(mut s: State) {
+    let place = s.diff.comment_place()
+    let at: Option<u64> = if place is .Ok(p) && s.review.commit == s.diff.newest { s.review.at(s.diff.shown.path, p) } else { .None }
+    let .Some(i) = at else { s.note = "No comment of your review ends on this line"; return }
+    let o = s.review.notes[i].clone()
+    s.mode = .Confirm {
+        question: "Remove your comment on line ${o.line}? y removes it, n keeps it"
+        job: ["pr-draft", s.review.repo.clone(), "${s.review.n}", s.review.commit.clone(), o.path.clone(), o.side.clone(), o.line.clone(), o.start_side.clone(), o.start_line.clone()]
+    }
+}
+
+/// `r`: the dialog to submit the review of pull request `i`.
+fn State.ask_review(mut s: State, i: Issue) -> Do {
+    if s.iss.busy == "review" || s.iss.queue.any({ j => j[0] == "pr-review" }) { s.note = "Still submitting a review"; return .Nothing }
+    let (_, owner, name) = parts(s.iss.repo)
+    let mine = i.author == s.iss.index.me
+    let with = if s.review.repo == s.iss.repo && s.review.n == i.n && !s.review.notes.is_empty() { "Submits your ${s.review.size()} on the code too. " } else { "" }
+    .AskPr(PrAsk {
+        job: ["pr-review", s.iss.repo.clone(), "${i.n}"], title: "", kind: if mine { "own" } else { "review" }
+        head: "Review $owner/$name #${i.n}"
+        info: "${with}Posted as ${s.iss.index.me}.${if mine { " GitHub lets nobody approve or refuse their own PR." } else { " ⌘⇧H/L changes the verdict." }}"
+    })
+}
+
+/// The job that sends review `r`, out of what the dialog answered: `pr-review`, repository,
+/// number, verdict and text. `seen` is the newest commit on screen, or empty.
+fn review_job(r: Review, a: Vec<str>, seen: str, path: str) -> Result<Vec<str>, str> {
+    if a.len() < 5 { return .Err("The review could not be read") }
+    if a[3] != "APPROVE" && a[4].trim().is_empty() && r.notes.is_empty() { return .Err("Nothing to submit yet: write something, comment on a line, or approve") }
+    // What was approved is what was looked at, not what was pushed since.
+    let commit = if r.notes.is_empty() { seen.clone() } else { r.commit.clone() }
+    .Ok(["pr-review", a[1].clone(), a[2].clone(), a[3].clone(), commit, a[4].clone(), path.clone()])
+}
+
+fn review_json(r: Review, event: str, commit: str, body: str) -> str {
+    let notes: Vec<str> = []
+    for o in r.notes {
+        let start = if o.start_line.is_empty() { "" } else { ",\"start_side\":${std.json.encode(o.start_side)},\"start_line\":${o.start_line}" }
+        notes.push("{\"path\":${std.json.encode(o.path)},\"side\":${std.json.encode(o.side)},\"line\":${o.line}$start,\"body\":${std.json.encode(o.body)}}")
+    }
+    let at = if commit.is_empty() { "" } else { "\"commit_id\":${std.json.encode(commit)}," }
+    let text = if body.trim().is_empty() { "" } else { "\"body\":${std.json.encode(body)}," }
+    "{$at$text\"event\":${std.json.encode(event)},\"comments\":[${std.text.join(notes, ",")}]}"
+}
+
+/// Posts it. `a` is what `review_job` made, without the `pr-`.
+priv fn post_review(gh: str, a: Vec<str>) -> Result<str, str> needs { std.sys.Process, std.sys.Fs } {
+    if a.len() < 7 { return .Err("nothing to post") }
+    let path = a[6]
+    let r = match read_review(path, a[1], std.num.parse_u64(a[2]) ?? 0) { .Ok(r) => r.clone(), .Err(e) => return .Err(e.clone()) }
+    let (host, owner, name) = parts(a[1])
+    try { save("$path.send", review_json(r, a[3], a[4], a[5]))? } catch { std.sys.IoError { .. } => return .Err("could not write $path.send") }
+    let done = run_gh(gh, ["api", "--hostname", host, "--method", "POST", "repos/$owner/$name/pulls/${a[2]}/reviews", "--input", "$path.send", "--jq", ".id"])
+    try { std.sys.Fs.remove("$path.send")? } catch { std.sys.IoError { .. } => () }
+    if done is .Ok(_) {
+        // Only what went out goes; a comment may have been added meanwhile.
+        if read_review(path, a[1], r.n) is .Ok(now) {
+            let left = Review { notes: [o.clone() for o in now.notes if !r.notes.contains(o)], ..now.clone() }
+            if !store_review(path, left) { return .Err("the review is posted, but $path could not be removed: submitting again would repeat it") }
+        }
+    }
+    done
+}

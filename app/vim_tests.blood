@@ -1,0 +1,303 @@
+namespace bunkai
+
+priv fn typed(mut s: State, keys: str) { for i in 0..keys.len() { let _ = s.press(keys.byte(i).to_u32()) } }
+
+priv fn at(s: State) -> str { "${s.diff.line}:${s.diff.col}" }
+
+/// Lines 1 to 7 are: `fn go(a: u8) {`, `    let été = a.b;`, empty, `}`, empty, `// Go`, `go(1)`.
+priv fn on_code() -> State {
+    let s = on_commits()
+    s.diff.take(Diff { files: [
+        FileDiff { path: "src/a.rs", patch: "@@ -1,6 +1,7 @@\n fn go(a: u8) {\n+    let été = a.b;\n \n }\n \n-// old\n+// Go\n go(1)\n@@ -20 +21 @@\n-x\n+y" }
+        FileDiff { path: "src/b.rs", patch: "@@ -1 +1 @@\n-p\n+q" }
+    ] })
+    s.diff.resize(1160.0, 700.0, 7.2)
+    s
+}
+
+test "motions move like vim's, over letters of any size, and skip hunk heads" {
+    let s = on_code()
+    assert at(s) == "1:0"
+    typed(mut s, "w"); assert at(s) == "1:3"
+    typed(mut s, "w"); assert at(s) == "1:5"
+    typed(mut s, "2e"); assert at(s) == "1:7"
+    typed(mut s, "$$"); assert at(s) == "1:13"
+    // `$` sticks to the ends of lines.
+    typed(mut s, "j"); assert at(s) == "2:19"
+    typed(mut s, "0w"); assert at(s) == "2:4"
+    typed(mut s, "wl"); assert at(s) == "2:10"
+    typed(mut s, "h"); assert at(s) == "2:8"
+    typed(mut s, "b"); assert at(s) == "2:4"
+    typed(mut s, "b"); assert at(s) == "1:13"
+    typed(mut s, "w^"); assert at(s) == "2:4"
+    // `w` stops on empty lines, `e` does not.
+    typed(mut s, "$$w"); assert at(s) == "3:0"
+    typed(mut s, "gg}"); assert at(s) == "3:0"
+    typed(mut s, "}"); assert at(s) == "5:0"
+    typed(mut s, "G"); assert at(s) == "11:0"
+    typed(mut s, "2k"); assert at(s) == "8:0"
+    typed(mut s, "{"); assert at(s) == "5:0"
+    typed(mut s, "4G"); assert at(s) == "4:0"
+    typed(mut s, "10k"); assert at(s) == "1:0"
+    typed(mut s, "]c"); assert at(s) == "2:0"
+    typed(mut s, "2]c"); assert at(s) == "10:0"
+    typed(mut s, "[c"); assert at(s) == "6:0"
+    typed(mut s, "ggbh"); assert at(s) == "1:0"
+    typed(mut s, "Glwwe$$"); assert at(s) == "11:0"
+}
+
+test "search goes round, ignores capitals unless typed, and Escape undoes it" {
+    let s = on_code()
+    typed(mut s, "j/")
+    assert s.mode is .Search
+    s.input("GO")
+    assert at(s) == "2:0"
+    s.input("go")
+    assert at(s) == "7:3"
+    let _ = s.enter()
+    typed(mut s, "n"); assert at(s) == "8:0"
+    typed(mut s, "n"); assert at(s) == "1:3"
+    typed(mut s, "N"); assert at(s) == "8:0"
+    let _ = s.escape()
+    assert s.diff.on && s.diff.query.is_empty()
+    typed(mut s, "/")
+    s.input("été")
+    assert at(s) == "2:8"
+    let _ = s.escape()
+    assert at(s) == "8:0" && s.mode is .Normal && s.diff.on
+    typed(mut s, "*n"); assert at(s) == "7:3"
+    s.diff.query = "nowhere"
+    typed(mut s, "n"); assert s.note == "Not found: nowhere" && at(s) == "7:3"
+}
+
+test "selections copy what they show, and cells split where they should" {
+    let s = on_code()
+    typed(mut s, "wvj")
+    assert s.press('y') is .Copy(t) && t == "go(a: u8) {\n    "
+    assert !s.diff.marked
+    typed(mut s, "ggVj")
+    assert s.press('y') is .Copy(t) && t == "fn go(a: u8) {\n    let été = a.b;"
+    typed(mut s, "ggy")
+    assert s.press('y') is .Copy(t) && t == "fn go(a: u8) {"
+    typed(mut s, "jwwvl")
+    let row = s.diff.rows[2].clone()
+    assert std.text.join(["${c.from}-${c.to}:${if c.bg == TEXT { "C" } else if c.bg == SELECT_BG { "S" } else { "" }}" for c in s.diff.cells(row)], " ") == "0-8: 8-10:S 10-11:C 11-20:"
+    let _ = s.escape()
+    assert s.diff.on && !s.diff.marked
+    typed(mut s, "ggjj")
+    assert s.diff.cells(s.diff.rows[3]).len() == 1
+}
+
+test "a definition is told from a use, by language" {
+    assert defines("pub(crate) async fn go(", "go", "rs") == 1 && defines("    let r = go(1);", "go", "rs") == 0
+    assert defines("    let go = 1;", "go", "rs") == 2 && defines("    let (a, go) = b;", "go", "rs") == 2 && defines("let x = go;", "go", "rs") == 0
+    assert defines("pub struct Going { go: u8 }", "go", "rs") == 0 && defines("struct go<T>", "go", "rs") == 1
+    assert defines("export const go = () => {", "go", "ts") == 1
+    assert defines("  const go = 1;", "go", "js") == 2 && defines("  async go(x) {", "go", "js") == 1 && defines("  if (go) {", "go", "js") == 0 && defines("  go(x);", "go", "js") == 0
+    assert defines("def go(x):", "go", "py") == 1 && defines("go = 1", "go", "py") == 1 && defines("go == 1", "go", "py") == 0 && defines("    go = 1", "go", "py") == 2
+    assert defines("func (t T) go(x int) {", "go", "go") == 1 && defines("// fn go", "go", "rs") == 0
+}
+
+test "answers prefer what is near, and give the uses on the definition itself" {
+    let hits: Vec<Hit> = [
+        Hit { path: "a/x.rs", line: 3, text: "let go", def: 2 }, Hit { path: "a/x.rs", line: 9, text: "go()" }
+        Hit { path: "a/y.rs", line: 1, text: "fn go", def: 1 }, Hit { path: "b/z.rs", line: 1, text: "fn go", def: 1 }, Hit { path: "b/z.ts", line: 1, text: "function go", def: 1 }
+    ]
+    let (_, near) = answers(hits, "a/x.rs", 9, false)
+    assert near.len() == 1 && near[0].line == 3
+    // A `let` below or in another file does not count.
+    let (_, far) = answers(hits, "a/x.rs", 2, false)
+    assert far.len() == 2 && far[0].path == "a/y.rs" && far[1].path == "b/z.rs"
+    let (uses, all) = answers(hits, "a/y.rs", 1, false)
+    assert uses && all.len() == 4
+}
+
+test "gd searches the clone at the commit, jumps, and comes back" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bunkai")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = sh(tmp.path(), "pwd -P")?
+        let _ = sh(dir, "git init -q -b main . && mkdir -p src lib && printf 'mod a;\\n\\npub fn helper() {}\\n' > lib/h.rs && printf 'fn go() {\\n    helper()\\n}\\n' > src/a.rs && printf 'helper x: y\\n' > 'n.md' && git add . && git -c user.name=t -c user.email=t@t commit -qm one && rm -r lib")?
+        let sha = sh(dir, "git rev-parse HEAD")?
+        // The files are gone from the folder; the commit still has them.
+        let r = web("no-gh", "$dir/c", ["pr-look", "github.com/o/a", "3", "helper", dir.clone(), sha.clone()], 1)
+        assert !r.failed && r.key == "helper" && r.hits.len() == 3
+        assert web("no-gh", "$dir/c", ["pr-look", "github.com/o/a", "3", "absent_name", dir.clone(), sha.clone()], 1).hits.is_empty()
+        assert web("no-gh", "$dir/c", ["pr-look", "github.com/o/a", "3", "x", dir.clone(), "0000000000000000000000000000000000000000"], 1).failed
+        // Files come from the clone too.
+        let blob = sh(dir, "git rev-parse HEAD:lib/h.rs")?
+        assert !web("no-gh", "$dir/c", ["pr-blob", "github.com/o/a", "3", blob.clone(), dir.clone()], 1).failed
+
+        let s = on_commits()
+        s.diff.take_all(Diff { files: [FileDiff { path: "src/a.rs", patch: "@@ -0,0 +1,3 @@\n+fn go() {\n+    helper()\n+}" }], commits: [Commit { sha: "c0", title: "" }, Commit { sha: sha.clone(), title: "" }], head: sha.clone() })
+        s.diff.resize(1160.0, 700.0, 7.2)
+        typed(mut s, "jwgd")
+        assert s.diff.looking == "helper" && s.diff.want_look && s.diff.busy()
+        s.found("other", r.hits)
+        assert !s.diff.tree
+        s.found(r.key, r.hits)
+        assert s.diff.tree && s.diff.aim is .Some(_)
+        s.diff.all_for = sha.clone()
+        s.diff.all = [TreeFile { path: "lib/h.rs", sha: blob.clone() }, TreeFile { path: "src/a.rs", sha: "b2" }]
+        s.diff.link()
+        assert s.diff.load("$dir/c/pulls", "blob", blob) && s.diff.shown.path == "lib/h.rs"
+        s.diff.resize(1160.0, 700.0, 7.2)
+        assert at(s) == "2:7" && s.diff.follow == 0
+        s.diff.travel(true)
+        s.diff.resize(1160.0, 700.0, 7.2)
+        assert !s.diff.tree && s.diff.shown.path == "src/a.rs" && at(s) == "2:4"
+        s.diff.travel(true)
+        typed(mut s, "0gd")
+        assert s.note == "No name under the cursor"
+    }
+}
+
+test "more places make a list to choose from" {
+    let s = on_code()
+    s.diff.looking = "go"
+    s.found("go", [Hit { path: "x.rs", line: 1, text: "fn go", def: 1 }, Hit { path: "y.rs", line: 2, text: "fn go", def: 1 }])
+    assert s.diff.hits_on && s.diff.hits_title == "2 definitions of go"
+    let w = ui.Scene.open<Msg>(1024, 1160.0, 700.0)
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let _ = s.escape()
+    assert s.diff.on && !s.diff.hits_on
+    s.diff.hits_on = true
+    typed(mut s, "jj")
+    let _ = s.enter()
+    assert !s.diff.hits_on && s.diff.last == "y.rs" && s.diff.back.len() == 1
+}
+
+test "the mouse sets the cursor, selects while held, and ⌘ asks for the definition" {
+    let s = on_code()
+    let w = ui.Scene.open<Msg>(1024, 1160.0, 700.0)
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let x = FILES_W + GAP + s.diff.gutter(s.code_w) + 4.5 * s.code_w
+    let y = TITLE_H + 1.0 + GAP + 30.0 + GAP + HUNK_H + CODE_H * 0.5
+    w.input_with(mut s, .Down { x, y }, draw, test_on)
+    assert at(s) == "1:4" && s.diff.drag
+    w.input_with(mut s, .Move { x: x + 3.0 * s.code_w, y: y + CODE_H }, draw, test_on)
+    assert s.diff.marked && s.diff.line == 2
+    w.input_with(mut s, .Up { x, y }, draw, test_on)
+    assert !s.diff.drag && s.diff.marked
+    s.point(s.diff.gutter(s.code_w) + 3.0 * s.code_w + 1.0, HUNK_H + 2.0, true, false)
+    assert s.diff.looking == "go" && !s.diff.marked
+    // Neither a hunk head nor below the end.
+    let was = at(s)
+    s.point(100.0, 4.0, false, false)
+    s.point(100.0, 600.0, false, false)
+    assert at(s) == was
+}
+
+test "a comment goes to its lines and side, only where GitHub takes it" {
+    let s = on_code()
+    let _ = s.press('j')
+    assert s.press('a') is .AskPr(p) && std.text.join(p.job, " ") == "pr-note github.com/o/a 3 c2 src/a.rs RIGHT 2  " && p.head == "Comment on a.rs:2"
+    // From an old line to a new one.
+    typed(mut s, "4jVj")
+    assert s.press('a') is .AskPr(p) && std.text.join(p.job, " ") == "pr-note github.com/o/a 3 c2 src/a.rs RIGHT 6 LEFT 5"
+    let _ = s.escape()
+    typed(mut s, "ggVG")
+    assert s.press('a') is .Nothing && s.note.contains("span")
+    let _ = s.escape()
+    // The same line in the whole file, and one outside the changes.
+    s.diff.tree = true
+    let patch = s.diff.shown.patch.clone()
+    s.diff.set_lines(whole("fn go(a: u8) {\n    let été = a.b;\n\n}\n\n// Go\ngo(1)\n8\n9\n10\n11\n12\n13\n14\n15\n16\n17\n18\n19\n20\ny\n", patch))
+    assert at(s) == "1:0"
+    assert s.press('a') is .AskPr(p) && p.job[6] == "2"
+    typed(mut s, "12G")
+    assert s.press('a') is .Nothing && s.note.contains("changed lines")
+    s.diff.choose(1)
+    assert s.press('a') is .Nothing
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bunkai")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = sh(tmp.path(), "pwd -P")?
+        std.sys.Fs.write("$dir/gh", std.bytes.of_str("#!/bin/sh\ncase \"$$*\" in *POST*) printf '%s|' \"$$@\" > \"$$(dirname \"$$0\")/sent\";; *) exit 1;; esac\n"))?
+        let _ = sh(dir, "chmod +x gh")?
+        let r = web("$dir/gh", "$dir/c", ["pr-note", "github.com/o/a", "3", "c2", "src/a.rs", "RIGHT", "6", "LEFT", "5", "@me look\n"], 1)
+        assert !r.failed && r.note == "Commented on src/a.rs" && r.key == "pr-note\0github.com/o/a\03\0c2\0src/a.rs\0RIGHT\06\0LEFT\05"
+        let sent = std.sys.Fs.read_text("$dir/sent")?
+        assert sent.contains("repos/o/a/pulls/3/comments|") && sent.contains("|-f|body=@me look\n|") && sent.contains("|-F|line=6|") && sent.contains("|-F|start_line=5|")
+        assert web("$dir/gh", "$dir/c", ["pr-note", "github.com/o/a", "3", "c2", "src/a.rs", "RIGHT", "6", "", "", ""], 1).failed
+    }
+}
+
+test "the code has its own keys: ^o and ^i go through jumps, and nothing of the lists is left" {
+    let s = on_code()
+    let w = ui.Scene.open<Msg>(1024, 1160.0, 700.0)
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let back = ui.Input.Key { key: .Char { ch: 'o' }, mods: ui.Mods { ctrl: true } }
+    let ahead = ui.Input.Key { key: .Char { ch: 'i' }, mods: ui.Mods { ctrl: true } }
+    typed(mut s, "jwG")
+    assert at(s) == "11:0"
+    w.input_with(mut s, back.clone(), draw, test_on)
+    assert at(s) == "2:4"
+    w.input_with(mut s, ahead.clone(), draw, test_on)
+    assert at(s) == "11:0"
+    // Across files, and small steps are no jumps.
+    typed(mut s, "Jk")
+    assert s.diff.shown.path == "src/b.rs"
+    w.input_with(mut s, back.clone(), draw, test_on)
+    assert s.diff.shown.path == "src/a.rs" && at(s) == "11:0"
+    w.input_with(mut s, back.clone(), draw, test_on)
+    w.input_with(mut s, back.clone(), draw, test_on)
+    assert at(s) == "2:4" && s.diff.back.is_empty()
+    // A new jump forgets the places ahead; one that goes nowhere is skipped.
+    typed(mut s, "gg")
+    assert s.diff.ahead.is_empty()
+    typed(mut s, "gg")
+    w.input_with(mut s, back.clone(), draw, test_on)
+    assert at(s) == "2:4"
+
+    typed(mut s, "gt")
+    assert s.tab() == 2 && s.diff.on && !s.diff.tree
+    w.input_with(mut s, .Key { key: .Char { ch: 'k' }, mods: ui.Mods { cmd: true } }, draw, test_on)
+    assert s.mode is .Normal
+}
+
+test "reading an issue, the keys of the list behind it do nothing" {
+    let s = on_pulls()
+    s.read(3)
+    let w = ui.Scene.open<Msg>(1024, 1160.0, 700.0)
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let was = s.cursor
+    let keys: Vec<u32> = ['}', '{', '2']
+    for ch in keys { w.input_with(mut s, .Key { key: .Char { ch }, mods: ui.Mods {} }, draw, test_on) }
+    assert s.iss.open == 3 && s.cursor == was && s.iss.view == 0
+    w.input_with(mut s, .Key { key: .Escape, mods: ui.Mods {} }, draw, test_on)
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Key { key: .Char { ch: '2' }, mods: ui.Mods {} }, draw, test_on)
+    assert s.iss.view == 1
+}
+
+test "⌘⇧H and ⌘⇧L go through the tabs, and through those of the code viewer" {
+    let s = on_pulls()
+    let w = ui.Scene.open<Msg>(1024, 1160.0, 700.0)
+    let shell = ui.FakeShell {}
+    let mods = ui.Mods { cmd: true, shift: true }
+    let keys: Vec<(u32, u64)> = [('L', 0), ('l', 1), ('H', 0), ('h', 2), ('h', 1), ('l', 2)]
+    for (ch, tab) in keys {
+        let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+        w.input_with(mut s, .Key { key: .Char { ch }, mods }, draw, test_on)
+        assert s.tab() == tab
+    }
+    w.input_with(mut s, .Key { key: .Char { ch: 'd' }, mods: ui.Mods {} }, draw, test_on)
+    assert s.diff.on
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Key { key: .Char { ch: 'l' }, mods }, draw, test_on)
+    assert s.diff.tree
+    w.input_with(mut s, .Key { key: .Char { ch: 'H' }, mods }, draw, test_on)
+    assert !s.diff.tree
+    // Also from the list of places, which it closes.
+    s.diff.hits_on = true
+    w.input_with(mut s, .Key { key: .Char { ch: 'L' }, mods }, draw, test_on)
+    assert s.diff.tree && !s.diff.hits_on
+    w.input_with(mut s, .Key { key: .Char { ch: '1' }, mods: ui.Mods { cmd: true } }, draw, test_on)
+    assert s.tab() == 2 && s.diff.on
+}

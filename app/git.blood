@@ -1,0 +1,472 @@
+/// Everything Bunkai knows about git: finding worktrees, judging them, and changing them.
+/// Runs in a child process (`bunkai scan`, `bunkai rebase ...`), so the window never waits on git.
+namespace bunkai
+
+pub const STALE_DAYS: u64 = 30
+
+@derive(std.Json, std.Eq)
+pub struct Tree {
+    pub project: str
+    /// The project's main worktree (or bare repository): where project-wide git commands run.
+    pub root: str
+    pub path: str
+    /// Empty when HEAD is detached, which is also the case in the middle of a rebase.
+    pub branch: str
+    /// What the worktree is compared with, such as `origin/main`. Empty when there is no main branch.
+    pub base: str = ""
+    /// `host/owner/name` of the `origin` remote, or empty.
+    pub repo: str = ""
+    pub is_main: bool = false
+    pub missing: bool = false
+    pub dirty: u64 = 0
+    /// Files whose uncommitted changes stand in the way of a rebase.
+    pub local: Vec<str> = []
+    pub ahead: u64 = 0
+    pub behind: u64 = 0
+    pub conflicts: Vec<str> = []
+    /// Commits on the pushed copy of this branch that are not in it, as after a rebase.
+    pub remote_only: u64 = 0
+    /// Why the worktree looks abandoned, or empty.
+    pub stale: str = ""
+    pub age_days: u64 = 0
+    /// When git last recorded work here, in Unix nanoseconds.
+    pub active: i64 = 0
+    pub subject: str = ""
+    pub error: str = ""
+}
+
+@derive(std.Json, std.Eq)
+pub struct Report {
+    pub message: str
+    pub trees: Vec<Tree>
+    pub git: str = ""
+    /// The address of a pull request that was made, and the worktree it came from.
+    pub pr: str = ""
+    pub pr_from: str = ""
+}
+
+/// `terminal` is the name or path of an app, or empty when none is chosen yet.
+pub struct Config { pub roots: Vec<str>, pub terminal: str }
+
+pub struct Refs { pub base: str = "", pub gone: Vec<str> = [] }
+
+pub fn parse_config(text: str, home: str) -> Config {
+    let c = Config { roots: [], terminal: "" }
+    for line in text.lines() {
+        let l = line.trim()
+        if l.starts_with("root ") {
+            let p = l[5..l.len()].trim()
+            c.roots.push(if p.starts_with("~/") { std.path.join(home, p[2..p.len()].clone()) } else { p.clone() })
+        }
+        if l.starts_with("terminal ") { c.terminal = l[9..l.len()].trim() }
+    }
+    if c.roots.is_empty() { c.roots.push(std.path.join(home, "code")) }
+    c
+}
+
+fn config_path() -> str needs { std.sys.Env } { std.path.join(std.sys.Env.var("HOME") ?? "", ".config/bunkai/config") }
+
+pub fn load_config() -> Config needs { std.sys.Fs, std.sys.Env } {
+    parse_config(std.sys.Fs.read_text(config_path()) ?? "", std.sys.Env.var("HOME") ?? "")
+}
+
+fn base_name(path: str) -> str {
+    let parts = path.split("/")
+    if parts.is_empty() { "" } else { parts[parts.len() - 1].clone() }
+}
+
+/// `/src/app` is `app`; the bare layouts `/src/app/.bare` and `/src/app/.git` are `app` too.
+pub fn project_name(root: str) -> str {
+    let name = base_name(root)
+    if name == ".bare" || name == ".git" { base_name(std.path.parent(root) ?? "") } else { name }
+}
+
+/// Reads `git worktree list --porcelain`. Git always lists the main worktree first.
+pub fn parse_worktrees(text: str) -> Vec<Tree> {
+    let out: Vec<Tree> = []
+    let root = ""
+    let project = ""
+    let bare = false
+    for line in text.lines() {
+        if line.starts_with("worktree ") {
+            if bare { let _ = out.pop() ?? out_of_order() }
+            bare = false
+            let path = line[9..line.len()].clone()
+            let first = root.is_empty()
+            if first { root = path.clone(); project = project_name(path) }
+            out.push(Tree { project: project.clone(), root: root.clone(), path: move path, branch: "", is_main: first })
+        } else if !out.is_empty() {
+            let at = out.len() - 1
+            if line == "bare" { bare = true }
+            if line.starts_with("branch refs/heads/") { out[at].branch = line[18..line.len()].clone() }
+            if line.starts_with("prunable") { out[at].missing = true }
+        }
+    }
+    if bare { let _ = out.pop() ?? out_of_order() }
+    // A submodule's git directory is not a project of its own.
+    if root.contains("/.git/modules/") { out.clear() }
+    out
+}
+
+priv fn out_of_order() -> Tree { Tree { project: "", root: "", path: "", branch: "" } }
+
+/// Reads `refname<TAB>upstream track<TAB>symref` lines and picks the branch to compare with:
+/// the remote's own default first, then the usual names.
+pub fn parse_refs(text: str) -> Refs {
+    let r = Refs {}
+    let names: Vec<str> = []
+    for line in text.lines() {
+        let f = line.split("\t")
+        if f.len() < 3 { continue }
+        if f[0] == "refs/remotes/origin/HEAD" && f[2].starts_with("refs/remotes/") {
+            r.base = f[2][13..f[2].len()].clone()
+        }
+        if f[1] == "[gone]" && f[0].starts_with("refs/heads/") { r.gone.push(f[0][11..f[0].len()].clone()) }
+        names.push(f[0].clone())
+    }
+    if !r.base.is_empty() && names.contains("refs/remotes/${r.base}") { return r }
+    r.base = ""
+    for full in ["refs/remotes/origin/main", "refs/remotes/origin/master"] {
+        if names.contains(full) { r.base = full[13..full.len()].clone(); return r }
+    }
+    for full in ["refs/heads/main", "refs/heads/master"] {
+        if names.contains(full) { r.base = full[11..full.len()].clone(); return r }
+    }
+    r
+}
+
+/// `github.com/owner/name` out of any of the forms git accepts for a remote's address.
+/// Empty for a remote that is a folder.
+pub fn parse_remote(url: str) -> str {
+    let s = url.trim()
+    let parts = s.split("://")
+    if parts.len() == 2 { s = parts[1].clone() }
+    let at = s.split("@")
+    s = at[at.len() - 1].clone()
+    if s.starts_with("/") || s.starts_with(".") { return "" }
+    if parts.len() == 1 { s = s.replace(":", "/") }
+    if s.ends_with("/") { s = s[0..s.len() - 1].clone() }
+    if s.ends_with(".git") { s = s[0..s.len() - 4].clone() }
+    if s.split("/").len() == 3 { s } else { "" }
+}
+
+/// Why a worktree looks abandoned. The main worktree never does.
+pub fn stale_reason(t: Tree, upstream_gone: bool) -> str {
+    if t.is_main || !t.error.is_empty() { return "" }
+    if t.missing { return "folder is gone" }
+    if upstream_gone { return "remote branch was deleted" }
+    if t.ahead == 0 && t.behind > 0 && t.dirty == 0 { return "nothing that isn't in ${t.base}" }
+    if t.age_days >= STALE_DAYS { return "no commits for ${t.age_days} days" }
+    ""
+}
+
+priv fn git(dir: str, args: Vec<str>) -> std.sys.Command {
+    let c = std.sys.command("git")
+    c.args = ["-C", dir.clone(), "--no-optional-locks"]
+    for a in args { c.args.push(a.clone()) }
+    c
+}
+
+priv fn ok(o: std.sys.Output) -> bool { o.status is .Code(c) && c == 0 }
+
+/// Runs one git command and answers its stdout, or what git complained about.
+priv fn run_git(dir: str, args: Vec<str>) -> Result<str, str> needs { std.sys.Process } {
+    let outs = std.sys.run_batch([git(dir, args)], 1) catch { std.sys.IoError { .. } => return .Err("could not start git") }
+    if ok(outs[0]) { .Ok(outs[0].stdout.trim()) } else { .Err(outs[0].stderr.trim()) }
+}
+
+priv const WIDTH: u64 = 8
+
+pub fn scan(c: Config) -> Vec<Tree> needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let find = std.sys.command("find")
+    for r in c.roots { find.args.push(r.clone()) }
+    for a in ["-maxdepth", "6", "-name", "node_modules", "-prune", "-o", "-name", ".git", "-print", "-prune"] { find.args.push(a.clone()) }
+    // An unreadable folder makes find exit nonzero while everything it did find is still good.
+    let found = std.sys.run_batch([find], 1)?
+
+    let lists: Vec<std.sys.Command> = []
+    for line in found[0].stdout.lines() {
+        if line.ends_with("/.git") { lists.push(git(line[0..line.len() - 5].clone(), ["worktree", "list", "--porcelain"])) }
+    }
+    let trees: Vec<Tree> = []
+    let roots: Vec<str> = []
+    for o in std.sys.run_batch(lists, WIDTH)? {
+        let ts = parse_worktrees(o.stdout)
+        if ts.is_empty() || roots.contains(ts[0].root) { continue }
+        roots.push(ts[0].root.clone())
+        trees.append_move(move ts)
+    }
+
+    let ref_cmds: Vec<std.sys.Command> = []
+    for r in roots {
+        ref_cmds.push(git(r, [
+            "for-each-ref", "--format=%(refname)%09%(upstream:track)%09%(symref)", "refs/heads",
+            "refs/remotes/origin/HEAD", "refs/remotes/origin/main", "refs/remotes/origin/master",
+        ]))
+        ref_cmds.push(git(r, ["remote", "get-url", "origin"]))
+    }
+    let refs: Vec<Refs> = []
+    let repos: Vec<str> = []
+    let ref_outs = std.sys.run_batch(ref_cmds, WIDTH)?
+    for r in 0..roots.len() {
+        refs.push(parse_refs(ref_outs[2 * r].stdout))
+        repos.push(parse_remote(ref_outs[2 * r + 1].stdout))
+    }
+
+    let cmds: Vec<std.sys.Command> = []
+    for i in 0..trees.len() {
+        for r in 0..roots.len() { if roots[r] == trees[i].root { trees[i].base = refs[r].base.clone(); trees[i].repo = repos[r].clone() } }
+        if trees[i].missing { continue }
+        let base = if trees[i].base.is_empty() { "HEAD" } else { trees[i].base.clone() }
+        let p = trees[i].path.clone()
+        cmds.push(git(p, ["status", "--porcelain"]))
+        cmds.push(git(p, ["log", "-1", "--format=%ct%x09%s"]))
+        cmds.push(git(p, ["rev-list", "--left-right", "--count", "${base}...HEAD"]))
+        // shortcut: predicts the conflicts of one merge, not of each replayed commit, switch to
+        // `git replay` once it is stable. `rebase` below rolls back when the prediction is wrong.
+        cmds.push(git(p, ["merge-tree", "--write-tree", "--name-only", "--no-messages", base, "HEAD"]))
+        // Written by staging and by a `git status` that notices edits; and by every commit,
+        // checkout and rebase. `--no-optional-locks` keeps the scan itself from writing them.
+        cmds.push(git(p, ["rev-parse", "--path-format=absolute", "--git-path", "index", "--git-path", "logs/HEAD"]))
+        // Fails when the branch was never pushed, which counts as none.
+        cmds.push(git(p, ["rev-list", "--count", "HEAD..refs/remotes/origin/${trees[i].branch}"]))
+    }
+    let outs = std.sys.run_batch(cmds, WIDTH)?
+    let now = (std.time.wall_ns() / 1_000_000_000).to_u64()
+    let at: u64 = 0
+    for i in 0..trees.len() {
+        if !trees[i].missing {
+            read_tree(mut trees[i], outs[at], outs[at + 1], outs[at + 2], outs[at + 3], now)
+            for file in outs[at + 4].stdout.lines() {
+                let st = std.sys.Fs.stat(file) catch { std.sys.IoError { .. } => continue }
+                trees[i].active = std.num.max<i64>(trees[i].active, st.modified.ns)
+            }
+            trees[i].remote_only = std.num.parse_u64(outs[at + 5].stdout.trim()) ?? 0
+            at += 6
+        }
+        let gone = false
+        for r in 0..roots.len() { if roots[r] == trees[i].root && refs[r].gone.contains(trees[i].branch) { gone = true } }
+        trees[i].stale = stale_reason(trees[i], gone)
+    }
+    recent_first(mut trees)
+    trees
+}
+
+/// Puts the project with the latest activity in any of its worktrees on top. Within a project,
+/// git's own order stays: the main worktree first.
+fn recent_first(mut trees: Vec<Tree>) {
+    let latest: Map<str, i64> = Map.new()
+    for t in trees { latest.insert(t.root.clone(), std.num.max<i64>(t.active, latest.get(t.root) ?? 0)) }
+    trees.sort_by({ a, b =>
+        let (x, y) = (latest.get(a.root) ?? 0, latest.get(b.root) ?? 0)
+        if x == y { a.root.cmp(b.root) } else { y.cmp(x) }
+    })
+}
+
+priv fn read_tree(mut t: Tree, status: std.sys.Output, log: std.sys.Output, counts: std.sys.Output, merge: std.sys.Output, now: u64) {
+    if !ok(status) { t.error = status.stderr.trim(); return }
+    t.dirty = status.stdout.lines().len()
+    t.local = local_changes(status.stdout)
+    if !ok(log) { t.subject = "no commits yet"; return }
+    let l = log.stdout.trim().split("\t")
+    let then = std.num.parse_u64(l[0]) ?? now
+    t.age_days = if now > then { (now - then) / 86_400 } else { 0 }
+    if l.len() > 1 { t.subject = l[1].clone() }
+    let n = counts.stdout.trim().split("\t")
+    if n.len() == 2 {
+        t.behind = std.num.parse_u64(n[0]) ?? 0
+        t.ahead = std.num.parse_u64(n[1]) ?? 0
+    }
+    if merge.status is .Code(c) && c == 1 {
+        // The first line is the merged tree's id; the conflicting files follow.
+        let names = merge.stdout.trim().lines()
+        for i in 1..names.len() { t.conflicts.push(names[i].clone()) }
+    }
+}
+
+/// Where a new worktree goes: beside the project, named `<project>-<branch>`; inside the
+/// project's folder when the repository is bare.
+pub fn new_path(root: str, branch: str) -> str {
+    let dir = std.path.parent(root) ?? "/"
+    let leaf = branch.replace("/", "-")
+    let name = base_name(root)
+    if name == ".bare" || name == ".git" { std.path.join(dir, leaf) } else { std.path.join(dir, "${name}-$leaf") }
+}
+
+/// Changes to tracked files, which git refuses to rebase over. Untracked files may stay.
+fn local_changes(status: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in status.lines() {
+        if line.len() > 3 && !line.starts_with("??") { out.push(line[3..line.len()].clone()) }
+    }
+    out
+}
+
+priv fn tracked_status(path: str) -> Result<str, str> needs { std.sys.Process } {
+    run_git(path, ["status", "--porcelain", "--untracked-files=no", "--ignore-submodules=all"])
+}
+
+priv fn stash_top(path: str) -> str needs { std.sys.Process } {
+    match run_git(path, ["rev-parse", "-q", "--verify", "refs/stash"]) { .Ok(id) => id.clone(), .Err(_) => "" }
+}
+
+/// Puts the changes stashed as `saved` back. Every worktree shares one stash list, so this only
+/// pops while that entry is still on top.
+priv fn restore(path: str, saved: str) -> bool needs { std.sys.Process } {
+    if stash_top(path) != saved { return false }
+    // Something was edited during the rebase: the reset below would destroy that.
+    if !(tracked_status(path) is .Ok(s) && s.is_empty()) { return false }
+    if run_git(path, ["stash", "pop", "--index"]) is .Ok(_) { return true }
+    // What was staged may not fit the rebased files while the changes themselves still do.
+    if run_git(path, ["stash", "pop"]) is .Ok(_) { return true }
+    // A conflicting pop keeps its stash entry but leaves markers in the files, which were clean.
+    let _ = run_git(path, ["reset", "--hard"])
+    false
+}
+
+/// `stash` says what to do with uncommitted changes: empty refuses, `stash` sets them aside in a
+/// git stash, `pop` also puts them back after the rebase. A failed rebase always puts them back.
+priv fn rebase(path: str, base: str, stash: str) -> str needs { std.sys.Process } {
+    // HEAD is detached during a rebase, so this also keeps the abort below away from one that
+    // the user already has in progress.
+    let branch = match run_git(path, ["symbolic-ref", "-q", "--short", "HEAD"]) {
+        .Ok(b) => b.clone()
+        .Err(_) => return "Not on a branch, or already rebasing: nothing changed"
+    }
+    let dirty = match tracked_status(path) {
+        .Ok(s) => !s.is_empty()
+        .Err(e) => return e.clone()
+    }
+    if dirty && stash.is_empty() { return "There are new local changes: nothing changed, press r again to see them" }
+    let saved = ""
+    if dirty {
+        let before = stash_top(path)
+        if run_git(path, ["stash", "push", "-m", "bunkai: before rebasing $branch"]) is .Err(e) { return "Could not stash, nothing changed: $e" }
+        saved = stash_top(path)
+        if saved == before { return "Could not stash the local changes: nothing changed" }
+    }
+    let result = match run_git(path, ["rebase", base.clone()]) {
+        .Ok(_) => {
+            if !dirty { return "Rebased onto $base" }
+            if stash != "pop" { return "Rebased onto $base. Local changes are in the stash: git stash pop" }
+            return if restore(path, saved) { "Rebased onto $base, local changes are back" } else { "Rebased onto $base. Local changes no longer fit, so they are still in the stash" }
+        }
+        .Err(why) => {
+            if run_git(path, ["symbolic-ref", "-q", "HEAD"]) is .Ok(_) { "Rebase refused: $why" } else {
+                match run_git(path, ["rebase", "--abort"]) {
+                    .Ok(_) => "Rebase hit conflicts and was rolled back"
+                    .Err(e) => return "Rebase stopped and could not be rolled back: $e"
+                }
+            }
+        }
+    }
+    if !dirty { return result }
+    if restore(path, saved) { "Local changes restored. $result" } else { "Local changes are still in the stash ($saved). $result" }
+}
+
+priv fn add(root: str, branch: str, base: str) -> str needs { std.sys.Process } {
+    if run_git(root, ["check-ref-format", "--branch", branch.clone()]) is .Err(_) { return "'$branch' is not a valid branch name" }
+    let path = new_path(root, branch)
+    let exists = run_git(root, ["show-ref", "--verify", "--quiet", "refs/heads/$branch"]) is .Ok(_)
+    let args: Vec<str> = if exists {
+        ["worktree", "add", path.clone(), branch.clone()]
+    } else {
+        ["worktree", "add", "--no-track", "-b", branch.clone(), path.clone(), if base.is_empty() { "HEAD" } else { base.clone() }]
+    }
+    match run_git(root, args) {
+        .Ok(_) => "Created $path"
+        .Err(e) => e.clone()
+    }
+}
+
+/// Makes a worktree of a pull request's branch: the branch itself, or a `pr-1234` when it is in a fork.
+priv fn checkout(root: str, n: str, branch: str, fork: bool) -> str needs { std.sys.Process } {
+    if run_git(root, ["check-ref-format", "--branch", branch.clone()]) is .Err(_) { return "'$branch' is not a valid branch name" }
+    let path = new_path(root, branch)
+    // Neither overwrites a local branch: the first is not one, and the second is not forced.
+    let from = if fork { "refs/pull/$n/head:refs/heads/$branch" } else { "+refs/heads/$branch:refs/remotes/origin/$branch" }
+    if run_git(root, ["fetch", "origin", from]) is .Err(e) { return "Could not fetch #$n: $e" }
+    let here = run_git(root, ["show-ref", "--verify", "--quiet", "refs/heads/$branch"]) is .Ok(_)
+    let args: Vec<str> = if here { ["worktree", "add", path.clone(), branch.clone()] } else { ["worktree", "add", "--track", "-b", branch.clone(), path.clone(), "refs/remotes/origin/$branch"] }
+    match run_git(root, args) { .Ok(_) => "Created $path", .Err(e) => e.clone() }
+}
+
+/// Takes `remove` and then a root and a path for each worktree. One refusal doesn't stop the rest.
+priv fn remove(args: Vec<str>) -> str needs { std.sys.Process } {
+    let done: u64 = 0
+    let kept: Vec<str> = []
+    let i: u64 = 1
+    while i + 1 < args.len() {
+        // Without --force git itself refuses to delete uncommitted work.
+        match run_git(args[i], ["worktree", "remove", args[i + 1].clone()]) {
+            .Ok(_) => done += 1
+            .Err(e) => if args.len() == 3 { return e.clone() } else { kept.push(base_name(args[i + 1])) }
+        }
+        i += 2
+    }
+    if args.len() == 3 { return "Removed ${args[2]} (its branch is kept)" }
+    if kept.is_empty() { return "Removed $done worktrees (their branches are kept)" }
+    "Removed $done, git refused ${kept.len()} (uncommitted work or locked): ${std.text.join(kept, ", ")}"
+}
+
+/// Replaces the pushed copy of a rebased branch. The lease refuses when the remote moved since the
+/// last fetch; the second flag also when it was fetched but its commits were never in this branch.
+priv fn force_push(path: str, branch: str) -> str needs { std.sys.Process } {
+    match run_git(path, ["push", "--force-with-lease", "--force-if-includes", "origin", "refs/heads/$branch:refs/heads/$branch"]) {
+        .Ok(_) => "Force-pushed $branch"
+        .Err(e) => if e.contains("stale info") || e.contains("remote ref updated") {
+            "Not pushed: origin/$branch has commits that were never in this worktree"
+        } else { "Not pushed: $e" }
+    }
+}
+
+/// Pushes the branch and opens a pull request for it. `a` is `pr`, path, branch, base, repository,
+/// title, description. The push is never forced, so a remote branch that moved on stays as it is.
+priv fn create_pr(gh: str, a: Vec<str>) -> str needs { std.sys.Process } {
+    if run_git(a[1], ["push", "--set-upstream", "origin", "refs/heads/${a[2]}:refs/heads/${a[2]}"]) is .Err(e) {
+        return "No PR: could not push ${a[2]}. $e"
+    }
+    let c = std.sys.command(gh)
+    c.args = ["pr", "create", "--repo=${a[4]}", "--head=${a[2]}", "--base=${a[3]}", "--title=${a[5]}", "--body=${a[6]}"]
+    let outs = std.sys.run_batch([c], 1) catch {
+        std.sys.IoError { .. } => return "Pushed, but no PR: this needs GitHub's gh (brew install gh, then gh auth login)"
+    }
+    if ok(outs[0]) { "Created ${outs[0].stdout.trim()}" } else { "Pushed, but no PR: ${outs[0].stderr.trim()}" }
+}
+
+/// `2.50.1` out of `git version 2.50.1 (Apple Git-155)`.
+priv fn git_version() -> str needs { std.sys.Process } {
+    match run_git("/", ["version"]) {
+        .Ok(s) => { let f = s.split(" "); if f.len() > 2 { f[2].clone() } else { "" } }
+        .Err(_) => "not found"
+    }
+}
+
+/// Runs one job and then scans again, so every answer carries the state after the change.
+pub fn work(args: Vec<str>) -> Report needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let a: Vec<str> = args.clone()
+    while a.len() < 4 { a.push("") }
+    let message = if a[0] == "rebase" { rebase(a[1], a[2], a[3])
+    } else if a[0] == "add" { add(a[1], a[2], a[3])
+    } else if a[0] == "checkout" && a.len() == 5 { checkout(a[1], a[2], a[3], a[4] == "fork")
+    } else if a[0] == "remove" {
+        remove(args)
+    } else if a[0] == "push" { force_push(a[1], a[2])
+    } else if a[0] == "pr" && a.len() == 7 { create_pr("gh", a)
+    } else if a[0] == "fetch" {
+        match run_git(a[1], ["fetch", "--all", "--prune"]) { .Ok(_) => "Fetched", .Err(e) => e.clone() }
+    } else { "" }
+    try {
+        let trees = scan(load_config())?
+        if a[0] == "rebase" && message.starts_with("Rebased") && trees.any({ t => t.path == a[1] && t.remote_only > 0 }) {
+            message = "$message. P force-pushes it"
+        }
+        let made = a[0] == "pr" && message.starts_with("Created https://")
+        Report {
+            message: message.clone(), trees: move trees, git: git_version()
+            pr: if made { message[8..message.len()].clone() } else { "" }, pr_from: if made { a[1].clone() } else { "" }
+        }
+    } catch {
+        std.sys.IoError { path, .. } => Report { message: "Scan failed: could not run $path", trees: [] }
+    }
+}

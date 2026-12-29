@@ -1,0 +1,314 @@
+namespace bunkai
+
+priv const PATCH: str = "@@ -10,3 +10,4 @@ fn go()\n a\n-old\r\n+\tnew\n+two\n b\n\\ No newline at end of file\n@@ -40 +41 @@\n-x\n+y"
+
+priv fn page_of(mut s: State) -> Do { let _ = s.press('g'); s.press('x') }
+
+priv fn on_diff() -> State {
+    let s = on_pulls()
+    s.open_diff(3)
+    s.diff.want = false
+    s.diff.take(Diff { files: [
+        FileDiff { path: "src/a.rs", status: "modified", added: 3, deleted: 2, patch: PATCH }
+        FileDiff { path: "logo.png", status: "added" }
+        FileDiff { path: "README.md", old: "README", status: "renamed", patch: "@@ -1 +1 @@\n-a\n+b" }
+    ] })
+    s.diff.resize(1160.0, 700.0, 7.2)
+    s
+}
+
+test "a patch becomes numbered lines" {
+    let ls = parse_patch(PATCH)
+    let text = std.text.join(["${l.kind}:${l.old}:${l.new}:${l.text}" for l in ls], "|")
+    assert text == "64:10:10:fn go()|32:10:10:a|45:11:0:old|43:0:11:    new|43:0:12:two|32:12:13:b|64:40:41:|45:40:0:x|43:0:41:y"
+    assert parse_patch("").is_empty() && parse_patch("@@ nonsense").len() == 1
+}
+
+test "long lines break at the width, between letters, and colors follow" {
+    let rows = code_rows([Code { kind: ' ', text: "abcdé日本x" }, Code { kind: '+', text: "" }], 3)
+    assert std.text.join(["${r.line}:${r.from}-${r.to}" for r in rows], " ") == "0:0-3 0:3-9 0:9-13 1:0-0"
+    let p: Vec<Paint> = [Paint { len: 4, color: 1 }, Paint { len: 9, color: 2 }]
+    assert std.text.join(["${x.len}/${x.color}" for x in cut_paint(p, 3, 9)], " ") == "1/1 5/2"
+    let none: Vec<Paint> = []
+    assert std.text.join(["${x.len}/${x.color}" for x in cut_paint(none, 3, 9)], " ") == "6/0"
+    assert cut_paint(p, 0, 0).is_empty()
+}
+
+test "colors only land on the file they were made for, and only when they add up" {
+    let s = on_diff()
+    assert s.diff.to_paint() is .Some(t) && t.starts_with("fn go()\na\nold\n    new")
+    assert s.diff.to_paint() is .None
+    let gen = s.diff.gen
+    s.diff.painted("$gen\n2\n1 5 2 6\n9 9")
+    assert s.diff.paint[2].len() == 2 && s.diff.paint[2][1].color == 6 && s.diff.paint[3].is_empty()
+    let _ = s.press('J')
+    s.diff.painted("$gen\n0\n1 5")
+    assert s.diff.file == 1 && s.diff.paint.is_empty() && s.diff.to_paint() is .None
+    // Prose stays plain.
+    let _ = s.press('J')
+    assert s.diff.file == 2 && !s.diff.lines.is_empty() && s.diff.to_paint() is .None
+    let _ = s.press('J')
+    assert s.diff.file == 2
+}
+
+test "d opens the changes of a PR, and closing goes back to where it was opened" {
+    let s = on_pulls()
+    let _ = s.press('d')
+    assert s.diff.on && s.diff.n == 4 && s.diff.want
+    // A comment goes to the PR whose changes show.
+    assert s.press('c') is .AskPr(p) && p.job[2] == "4"
+    assert page_of(mut s) is .Browse(url) && url == "https://github.com/o/a/pull/4/files"
+    assert s.press('x') is .Nothing && s.mode is .Normal
+    let _ = s.escape()
+    assert !s.diff.on && s.iss.open == 0 && s.tab() == 2
+    s.read(3)
+    let _ = s.press('d')
+    let _ = s.escape()
+    assert !s.diff.on && s.iss.open == 3
+    let _ = s.press('d')
+    s.show_tab(0)
+    assert !s.diff.on
+    s = on_issues()
+    let _ = s.press('d')
+    assert !s.diff.on
+}
+
+test "fresh changes keep the file that shows; the same ones change nothing" {
+    let s = on_diff()
+    s.diff.show(2)
+    let gen = s.diff.gen
+    s.diff.take(s.diff.data.clone())
+    assert s.diff.gen == gen
+    let less = Diff { files: [s.diff.data.files[2].clone()] }
+    s.diff.take(move less)
+    assert s.diff.file == 0 && s.diff.data.files[0].path == "README.md"
+    s.diff.take(Diff {})
+    assert s.diff.rows.is_empty()
+}
+
+test "the diff draws, scrolls and switches file by click; ctrl+d moves issues, not worktrees" {
+    let s = on_diff()
+    let body = std.text.join(["+line $n \"text\"" for n in 0..400], "\n")
+    s.diff.take(Diff { files: [FileDiff { path: "a.rs", patch: "@@ -0,0 +1,400 @@\n$body" }, FileDiff { path: "logo.png" }] })
+    s.diff.resize(1160.0, 700.0, 7.2)
+    let w = ui.Scene.open<Msg>(1024, 1160.0, 700.0)
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Wheel { x: 700.0, y: 300.0, dy: 900.0 }, draw, test_on)
+    assert s.diff.list.shown().anchor > 20
+    let at = s.diff.list.offset()
+    s.half(true)
+    assert s.diff.list.offset() > at
+    s.diff.resize(900.0, 700.0, 7.2)
+    assert s.diff.list.shown().anchor > 20
+    let y = TITLE_H + 1.0 + GAP + 32.0 + 12.0 + TABS_H + 8.0 + FILE_H * 1.5
+    w.input_with(mut s, .Down { x: 60.0, y }, draw, test_on)
+    w.input_with(mut s, .Up { x: 60.0, y }, draw, test_on)
+    assert s.diff.file == 1
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+
+    s = on_issues()
+    let was = s.cursor
+    s.half(true)
+    assert s.cursor == was && s.iss.cursor == 2
+}
+
+test "fetching changes stores every file, and a failure keeps the old copy" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bunkai")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = sh(tmp.path(), "pwd -P")?
+        std.sys.Fs.write("$dir/gh", std.bytes.of_str("#!/bin/sh\nd=$$(dirname \"$$0\")\n[ -e \"$$d/off\" ] && { echo gone >&2; exit 1; }\ncase \"$$*\" in *repos/o/r/pulls/7/files*) printf '%s\\n' '{\"path\":\"a\",\"old\":\"\",\"status\":\"added\",\"added\":1,\"deleted\":0,\"patch\":\"@@ -0,0 +1 @@\\n+x\"}'; printf '%s\\n' '{\"path\":\"b\",\"old\":\"\",\"status\":\"removed\",\"added\":0,\"deleted\":1,\"patch\":\"\"}';; esac\n"))?
+        let _ = sh(dir, "chmod +x gh")?
+        let r = web("$dir/gh", "$dir/c", ["pr-diff", "github.com/o/r", "7"], 1)
+        assert !r.failed && r.job == "diff" && read_diff("$dir/c/pulls", 7).files.len() == 2
+        let _ = sh(dir, "touch off")?
+        assert web("$dir/gh", "$dir/c", ["pr-diff", "github.com/o/r", "7"], 1).note == "GitHub: gone"
+        assert read_diff("$dir/c/pulls", 7).files[0].patch.ends_with("+x")
+    }
+}
+
+priv fn said(topic: u64, line: u64, body: str) -> Comment { Comment { author: "bob", body: body.clone(), path: "src/a.rs", topic, line } }
+
+/// The rows as text: a number for code, `h` for who said something, `t` for a line of it.
+priv fn shape(s: State) -> str {
+    let out = ""
+    for r in s.diff.rows {
+        if r.note == 0 { out.push("${r.line} ") } else if s.diff.notes[r.note - 1].post > 0 { out.push("h") } else if s.diff.notes[r.note - 1].h != 10.0 { out.push("t") } else { out.push(". ") }
+    }
+    out.trim()
+}
+
+test "review comments stand under their line; without one on top; resolved ones are folded" {
+    let s = on_diff()
+    assert shape(s) == "0 1 2 3 4 5 6 7 8"
+    s.diff.take_talk([
+        said(1, 12, "new side"), said(1, 12, "reply")
+        Comment { left: true, ..said(2, 11, "old side") }
+        Comment { outdated: true, ..said(3, 0, "lost its line") }
+        said(4, 999, "not in the patch")
+        Comment { resolved: true, ..said(5, 13, "done") }
+        Comment { path: "logo.png", ..said(6, 0, "ugly") }
+        Comment { author: "x", body: "not on code" }
+    ])
+    s.diff.resize(1160.0, 700.0, 7.2)
+    assert shape(s) == "ht. ht. 0 1 2 ht. 3 4 htht. 5 h. 6 7 8"
+    assert s.diff.waiting("src/a.rs") == 4 && s.diff.waiting("logo.png") == 1 && s.diff.waiting("README.md") == 0
+    s.diff.unfold(5)
+    s.diff.resize(1160.0, 700.0, 7.2)
+    assert shape(s).contains("5 ht. 6")
+    s.diff.unfold(5)
+    s.diff.resize(1160.0, 700.0, 7.2)
+    assert shape(s).contains("5 h. 6")
+
+    // Everything draws, also under a file without text, and the faces of who speaks are loaded.
+    let w = ui.Scene.open<Msg>(1024, 1160.0, 700.0)
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    assert s.faces().len() == 6
+    s.diff.show(1)
+    s.diff.resize(1160.0, 700.0, 7.2)
+    assert shape(s) == "ht."
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+}
+
+test "comments that come in later leave the view where it was" {
+    let s = on_diff()
+    let body = std.text.join(["+line $n" for n in 0..400], "\n")
+    s.diff.take(Diff { files: [FileDiff { path: "src/a.rs", patch: "@@ -0,0 +1,400 @@\n$body" }] })
+    s.diff.resize(1160.0, 700.0, 7.2)
+    s.wheel(3000.0)
+    let line = s.diff.rows[s.diff.list.shown().anchor].line
+    assert line > 100
+    s.diff.take_talk([said(1, 5, "above\n\nwith\n\nmany\n\nlines")])
+    s.diff.resize(1160.0, 700.0, 7.2)
+    assert s.diff.rows[s.diff.list.shown().anchor].line == line
+}
+
+priv fn on_commits() -> State {
+    let s = on_diff()
+    let all = Diff { files: s.diff.data.files.clone(), commits: [Commit { sha: "c1", title: "first" }, Commit { sha: "c2", title: "second" }], head: "c2" }
+    s.diff.take_all(move all)
+    s.diff.resize(1160.0, 700.0, 7.2)
+    s
+}
+
+priv fn wants(s: State) -> str { std.text.join(["$job $id" for (job, id) in s.diff.missing()], ",") }
+
+priv fn listed(s: State) -> str {
+    std.text.join(["${e.depth}${if e.dir { if e.open { "-" } else { "+" } } else { " " }}${e.path}" for e in s.diff.entries], "|")
+}
+
+priv fn some_files() -> Vec<TreeFile> {
+    [TreeFile { path: p.clone(), sha: "b-$p" } for p in ["README.md", "a/deep/x.rs", "a/z.rs", "logo.png", "src/a.rs", "src/b.rs", "zoo.txt"]]
+}
+
+test "a whole file has its changes in place, with both line numbers" {
+    let text = "1\n2\n3\nnew\n5\n6\n7\nlast"
+    let ls = whole(text, "@@ -3,3 +3,3 @@ x\n 3\n-old\n+new\n 5")
+    assert std.text.join(["${l.kind}:${l.old}:${l.new}:${l.text}" for l in ls], "|") == "32:1:1:1|32:2:2:2|32:3:3:3|45:4:0:old|43:0:4:new|32:5:5:5|32:6:6:6|32:7:7:7|32:8:8:last"
+    assert whole("a\nb\n", "").len() == 2 && whole("", "").is_empty()
+    // A patch that is not of this file must not read past its end.
+    assert whole("a\n", "@@ -90,1 +90,1 @@\n-x\n+y").len() == 3
+}
+
+test "commits are picked by key and click, bring their own changes, and hide review comments" {
+    let s = on_commits()
+    s.diff.take_talk([said(1, 12, "hey")])
+    assert wants(s) == "" && s.diff.waiting("src/a.rs") == 1
+    s.browse(false)
+    assert s.diff.pick == 0
+    s.browse(true)
+    assert s.diff.on && s.diff.pick == 1 && wants(s) == "commit c1" && s.diff.lines.is_empty() && s.diff.waiting("src/a.rs") == 0
+    assert page_of(mut s) is .Browse(url) && url == "https://github.com/o/a/pull/3/commits/c1"
+    s.browse(true)
+    s.browse(true)
+    assert s.diff.pick == 2
+    // The file that showed stays, if the commit has it.
+    s.diff.data_for = "c2"
+    s.diff.take(Diff { files: [FileDiff { path: "0" }, FileDiff { path: "src/a.rs", patch: "@@ -1 +12 @@\n-x\n+y" }] })
+    s.diff.resize(1160.0, 700.0, 7.2)
+    assert s.diff.file == 1 && shape(s) == "0 1 2"
+
+    // A push that drops the commit goes back to all changes; one that moves it does not.
+    s.diff.take_all(Diff { files: [], commits: [Commit { sha: "c0", title: "" }, Commit { sha: "c1", title: "" }, Commit { sha: "c2", title: "" }], head: "c2" })
+    assert s.diff.pick == 3
+    s.diff.take_all(Diff { files: [FileDiff { path: "n" }], commits: [Commit { sha: "d1", title: "" }], head: "d1" })
+    assert s.diff.pick == 0 && s.diff.shown.path == "n"
+}
+
+test "the tree opens the folders with changes, folders first, and marks them" {
+    let s = on_commits()
+    let _ = s.press('t')
+    assert wants(s) == "tree c2"
+    s.diff.all_for = "c2"
+    s.diff.all = some_files()
+    s.diff.link()
+    assert listed(s) == "0+a/|0-src/|1 src/a.rs|1 src/b.rs|0 README.md|0 logo.png|0 zoo.txt"
+    assert s.diff.marks.contains("src/") && !s.diff.marks.contains("a/")
+    assert s.diff.shown.path == "src/a.rs" && wants(s) == "blob b-src/a.rs"
+    let _ = s.press('J')
+    assert s.diff.shown.path == "src/b.rs" && s.diff.shown.patch.is_empty()
+    assert page_of(mut s) is .Browse(url) && url == "https://github.com/o/a/blob/c2/src/b.rs"
+    s.diff.open_at(0)
+    assert listed(s).starts_with("0-a/|1+a/deep/|1 a/z.rs|0-src/") && s.diff.shown.path == "src/b.rs"
+    let _ = s.press('J')
+    let _ = s.press('o')
+    assert listed(s).starts_with("0-a/|1-a/deep/|2 a/deep/x.rs|1 a/z.rs")
+    let w = ui.Scene.open<Msg>(1024, 1160.0, 700.0)
+    let shell = ui.FakeShell {}
+    s.diff.resize(1160.0, 700.0, 7.2)
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    // Another commit has another tree; what failed is asked again after R only.
+    s.browse(true)
+    s.diff.pending.insert("tree c1")
+    s.diff.pending.insert("commit c1")
+    assert wants(s) == "" && s.diff.entries.is_empty()
+    s.diff.give_up()
+    assert wants(s) == "" && !s.diff.busy()
+    let _ = s.press('R')
+    assert wants(s) == "commit c1,tree c1"
+    let _ = s.press('t')
+    assert wants(s) == "commit c1"
+}
+
+test "a commit, its tree and its files are fetched and stored as they are" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bunkai")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = sh(tmp.path(), "pwd -P")?
+        std.sys.Fs.write("$dir/gh", std.bytes.of_str("#!/bin/sh\ncase \"$$*\" in *commits/c1*) printf '%s\\n' '{\"path\":\"a\",\"status\":\"added\",\"patch\":\"@@ -0,0 +1 @@\\n+x\"}';; *trees/c1*) echo '{\"cut\":false,\"files\":[{\"path\":\"a\",\"sha\":\"b1\",\"size\":9}]}';; *blobs/b1*) printf '\\n  x\\n\\n';; *blobs/b2*) printf '\\211PNG\\000\\001';; *) exit 1;; esac\n"))?
+        let _ = sh(dir, "chmod +x gh")?
+        for (job, id) in [("commit", "c1"), ("tree", "c1"), ("blob", "b1"), ("blob", "b2")] {
+            let r = web("$dir/gh", "$dir/c", ["pr-$job", "github.com/o/r", "3", id.clone()], 1)
+            assert !r.failed && r.job == job && r.key == id
+        }
+        assert web("$dir/gh", "$dir/c", ["pr-tree", "github.com/o/r", "3", ""], 1).failed
+        let s = on_commits()
+        s.diff.choose(1)
+        assert s.diff.load("$dir/c/pulls", "commit", "c1") && s.diff.data.files.len() == 1
+        s.diff.toggle_tree()
+        assert s.diff.load("$dir/c/pulls", "tree", "c1") && s.diff.shown.path == "a"
+        s.diff.arrived("$dir/c/pulls", "blob", "b1", false)
+        // The blank lines at both ends are part of the file.
+        assert s.diff.lines.len() == 3 && s.diff.lines[1].text == "  x" && wants(s) == ""
+        assert s.diff.load("$dir/c/pulls", "blob", "b2") && s.diff.why.contains("not text")
+        assert !s.diff.load("$dir/c/pulls", "blob", "none")
+    }
+}
+
+test "the back button leaves the changes at once, whatever is searched or selected" {
+    let s = on_diff()
+    assert s.diff.on
+    let n = s.iss.open
+    let reader = s.diff.reader
+    s.diff.query = "new"
+    s.diff.marked = true
+    let w = ui.Scene.open<Msg>(1024, 1160.0, 700.0)
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let (x, y) = (GAP + 16.0, TITLE_H + 1.0 + GAP + 16.0)
+    w.input_with(mut s, .Down { x, y }, draw, test_on)
+    w.input_with(mut s, .Up { x, y }, draw, test_on)
+    assert !s.diff.on && s.mode is .Normal && s.iss.open == if reader { n } else { 0 }
+}

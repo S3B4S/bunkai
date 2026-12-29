@@ -1,0 +1,575 @@
+/// Reading code with vim's keys: a cursor, motions, search, selections and jumps.
+namespace bunkai
+
+/// A place to come back to. `line` counts in the old file when `left` is set.
+pub struct Place { pub tree: bool, pub pick: u64, pub path: str, pub line: u64, pub left: bool = false, pub col: u64 = 0 }
+
+/// Part of a row in one color on one background; 0 is none.
+pub struct Cell { pub from: u64, pub to: u64, pub color: u32, pub bg: u32 }
+
+const SELECT_BG: u32 = 0x3b3360
+const MATCH_BG: u32 = 0x5c4a12
+const HIT_H: f32 = 26.0
+
+fn letter(b: u8) -> bool { b >= 128 || b == '_' || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+/// 0 for space or nothing, 1 for letters, 2 for signs.
+fn sort_of(t: str, i: u64) -> u8 { if i >= t.len() || t.byte(i) == ' ' { 0 } else if letter(t.byte(i)) { 1 } else { 2 } }
+
+fn prev_char(t: str, at: u64) -> u64 {
+    if at == 0 { return 0 }
+    let i = at - 1
+    while i > 0 && !t.is_char_boundary(i) { i -= 1 }
+    i
+}
+
+/// Where letter `n` starts, the last one if there are fewer.
+fn col_at(t: str, n: u64) -> u64 {
+    let i: u64 = 0
+    let k: u64 = 0
+    while k < n && next_char(t, i) < t.len() { i = next_char(t, i); k += 1 }
+    if t.is_empty() { 0 } else { i }
+}
+
+/// The word at a place, empty when there is none.
+pub fn word_at(t: str, at: u64) -> str {
+    if sort_of(t, at) != 1 { return "" }
+    let from = at
+    let to = at
+    while from > 0 && letter(t.byte(from - 1)) { from -= 1 }
+    while to < t.len() && letter(t.byte(to)) { to += 1 }
+    t[from..to].clone()
+}
+
+/// Where a line has the searched text. Capitals only matter when there are some in it.
+pub fn matches(t: str, query: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if query.is_empty() { return out }
+    let low = std.text.ascii_lower_str(query)
+    let hay = if low == query { std.text.ascii_lower_str(t) } else { t.clone() }
+    let at: u64 = 0
+    while at < hay.len() {
+        let rest = hay[at..hay.len()].clone()
+        let i = rest.find(query) ?? rest.len()
+        if i == rest.len() { break }
+        out.push((at + i, at + i + query.len()))
+        at += i + query.len()
+    }
+    out
+}
+
+fn Changes.text(d: Changes) -> str { if d.line < d.lines.len() { d.lines[d.line].text.clone() } else { "" } }
+
+/// The next line with code.
+fn Changes.beside(d: Changes, from: u64, down: bool) -> Option<u64> {
+    let i = from
+    loop {
+        if down { i += 1; if i >= d.lines.len() { return .None } } else { if i == 0 { return .None }; i -= 1 }
+        if d.lines[i].kind != '@' { return .Some(i) }
+    }
+}
+
+/// Puts the cursor somewhere and keeps it in sight.
+fn Changes.put_cursor(mut d: Changes, line: u64, col: u64) {
+    d.line = line
+    let t = d.text()
+    d.col = if col < t.len() { col } else { prev_char(t, t.len()) }
+    d.goal = t[0..d.col].char_count()
+    if d.follow == 0 { d.follow = 1 }
+}
+
+fn Changes.move_lines(mut d: Changes, n: u64, down: bool) {
+    let goal = d.goal
+    let at = d.line
+    for _ in 0..n { if d.beside(at, down) is .Some(i) { at = i } else { break } }
+    d.line = at
+    d.col = col_at(d.text(), goal)
+    if d.follow == 0 { d.follow = 1 }
+}
+
+/// `w`, `b` and `e`.
+fn Changes.move_word(mut d: Changes, how: u32) {
+    let line = d.line
+    let t = d.text()
+    let i = d.col
+    if how == 'w' {
+        let k = sort_of(t, i)
+        while k != 0 && i < t.len() && sort_of(t, i) == k { i = next_char(t, i) }
+    } else if how == 'e' { i = if t.is_empty() { 0 } else { next_char(t, i) } }
+    if how == 'b' {
+        loop {
+            while i > 0 && sort_of(t, prev_char(t, i)) == 0 { i = prev_char(t, i) }
+            if i > 0 { break }
+            let .Some(up) = d.beside(line, false) else { d.put_cursor(line, 0); return }
+            line = up
+            t = d.lines[up].text.clone()
+            i = t.len()
+            if t.is_empty() { d.put_cursor(line, 0); return }
+        }
+        let k = sort_of(t, prev_char(t, i))
+        while i > 0 && sort_of(t, prev_char(t, i)) == k { i = prev_char(t, i) }
+        d.put_cursor(line, i)
+        return
+    }
+    loop {
+        while i < t.len() && sort_of(t, i) == 0 { i = next_char(t, i) }
+        if i < t.len() { break }
+        let .Some(next) = d.beside(line, true) else { d.put_cursor(line, t.len()); return }
+        line = next
+        t = d.lines[next].text.clone()
+        i = 0
+        if t.is_empty() && how == 'w' { break }
+    }
+    if how == 'e' {
+        let k = sort_of(t, i)
+        while next_char(t, i) < t.len() && sort_of(t, next_char(t, i)) == k { i = next_char(t, i) }
+    }
+    d.put_cursor(line, i)
+}
+
+/// `{` and `}`: the next empty line.
+fn Changes.move_block(mut d: Changes, down: bool) {
+    let at = d.line
+    let text = false
+    while d.beside(at, down) is .Some(i) {
+        at = i
+        if !d.lines[i].text.trim().is_empty() { text = true } else if text { break }
+    }
+    d.put_cursor(at, 0)
+}
+
+/// `]c` and `[c`: where the next change starts.
+fn Changes.move_change(mut d: Changes, down: bool) {
+    let at = d.line
+    while d.beside(at, down) is .Some(i) {
+        at = i
+        if d.lines[i].kind != ' ' && (i == 0 || d.lines[i - 1].kind == ' ' || d.lines[i - 1].kind == '@') { d.put_cursor(i, 0); d.follow = 2; return }
+    }
+}
+
+/// Goes to the next match, around the end if need be; false when there is none.
+fn Changes.search(mut d: Changes, down: bool, stay: bool) -> bool {
+    let n = d.lines.len()
+    if n == 0 { return false }
+    for step in 0..n + 1 {
+        let i = if down { (d.line + step) % n } else { (d.line + n * 2 - step) % n }
+        if d.lines[i].kind == '@' { continue }
+        let best: Option<u64> = .None
+        for (from, _) in matches(d.lines[i].text, d.query) {
+            let ok = if step > 0 && step < n { true } else if step == n { true } else if down { from > d.col || (stay && from == d.col) } else { from < d.col }
+            if ok && (best is .None || !down) { best = .Some(from) }
+        }
+        if best is .Some(col) { d.put_cursor(i, col); return true }
+    }
+    false
+}
+
+/// The selection, first place first.
+pub fn Changes.selected(d: Changes) -> Option<((u64, u64), (u64, u64))> {
+    if !d.marked { return .None }
+    let (a, b) = ((d.mark_line, d.mark_col), (d.line, d.col))
+    let swap = b.0 < a.0 || (b.0 == a.0 && b.1 < a.1)
+    if swap { .Some((b, a)) } else { .Some((a, b)) }
+}
+
+/// The selected part of a line.
+fn Changes.selected_in(d: Changes, line: u64) -> Option<(u64, u64)> {
+    let .Some((a, b)) = d.selected() else { return .None }
+    if line < a.0 || line > b.0 { return .None }
+    let t = d.lines[line].text
+    if d.whole_lines { return .Some((0, t.len())) }
+    let from = if line == a.0 { a.1 } else { 0 }
+    let to = if line == b.0 { std.num.min<u64>(next_char(t, b.1), t.len()) } else { t.len() }
+    .Some((std.num.min<u64>(from, to), to))
+}
+
+/// shortcut: tabs come out as four spaces, keep the raw line when someone pastes a Makefile
+pub fn Changes.copied(d: Changes) -> str {
+    let .Some((a, b)) = d.selected() else { return d.text() }
+    let out: Vec<str> = []
+    for i in a.0..b.0 + 1 {
+        if d.lines[i].kind == '@' { continue }
+        if d.selected_in(i) is .Some((from, to)) { out.push(d.lines[i].text[from..to].clone()) }
+    }
+    std.text.join(out, "\n")
+}
+
+/// Splits the colors of a row where the search, the selection or the cursor starts or ends.
+pub fn Changes.cells(d: Changes, row: Row) -> Vec<Cell> {
+    let t = d.lines[row.line].text
+    let marks: Vec<(u64, u64, u32)> = [(a, b, MATCH_BG) for (a, b) in matches(t, d.query)]
+    if d.selected_in(row.line) is .Some((a, b)) { marks.push((a, b, SELECT_BG)) }
+    if row.line == d.line { marks.push((d.col, next_char(t, d.col), TEXT)) }
+    let out: Vec<Cell> = []
+    let at = row.from
+    for p in cut_paint(d.paint[row.line], row.from, row.to) {
+        let end = at + p.len
+        while at < end {
+            let to = end
+            let bg: u32 = 0
+            for (a, b, c) in marks {
+                if a <= at && at < b { bg = c }
+                if a > at { to = std.num.min<u64>(to, a) }
+                if b > at { to = std.num.min<u64>(to, b) }
+            }
+            out.push(Cell { from: at, to, color: p.color, bg })
+            at = to
+        }
+    }
+    // An empty line still shows that it is selected, or where the cursor is.
+    if t.is_empty() { for (_, _, c) in marks { out = [Cell { from: 0, to: 0, color: 0, bg: c }] } }
+    out
+}
+
+/// The row the cursor is on.
+fn Changes.cursor_row(d: Changes) -> Option<u64> {
+    let found: Option<u64> = .None
+    for r in 0..d.rows.len() {
+        let row = d.rows[r]
+        if row.line == d.line && row.note == 0 && row.from <= d.col { found = .Some(r) }
+    }
+    found
+}
+
+/// Scrolls to the cursor when it was moved.
+fn Changes.settle(mut d: Changes) {
+    if d.follow == 0 || d.rows.is_empty() { return }
+    let far = d.follow == 2
+    d.follow = 0
+    let .Some(r) = d.cursor_row() else { return }
+    if far {
+        let top = d.list.rows.top(r)
+        if top < d.list.offset() || top + ui.engine.height_units(CODE_H) > d.list.offset() + d.list.view || d.list.offset() == 0 { let _ = d.list.scroll_to(std.num.max<i64>(top - d.list.view / 3, 0)) }
+        return
+    }
+    reveal(mut d.list, if r > 0 { r - 1 } else { 0 })
+    reveal(mut d.list, std.num.min<u64>(r + 1, d.rows.len() - 1))
+    reveal(mut d.list, r)
+}
+
+/// After scrolling the cursor comes along, as far as needed.
+fn Changes.keep_in_sight(mut d: Changes) {
+    let .Some(r) = d.cursor_row() else { return }
+    let (from, to) = (d.list.offset(), d.list.offset() + d.list.view)
+    let high = ui.engine.height_units(CODE_H)
+    let top = d.list.rows.top(r)
+    if top >= from && top + high <= to { return }
+    let at = d.list.shown()
+    let best: Option<u64> = .None
+    for i in at.first..std.num.min<u64>(at.end, d.rows.len()) {
+        let row = d.rows[i]
+        let y = d.list.rows.top(i)
+        if row.note > 0 || d.lines[row.line].kind == '@' || y < from || y + high > to { continue }
+        if best is .None || top >= from { best = .Some(i) }
+    }
+    if best is .Some(i) {
+        let goal = d.goal
+        d.line = d.rows[i].line
+        d.col = std.num.max<u64>(col_at(d.text(), goal), d.rows[i].from)
+    }
+}
+
+/// Puts the cursor under the mouse; false when there is no code there.
+pub fn Changes.point(mut d: Changes, x: f32, y: f32, code_w: f32, drag: bool) -> bool {
+    let at = d.list.shown()
+    let at_y = ui.engine.height_units(std.num.max<f32>(y, 0.0)) + d.list.offset()
+    for r in at.first..std.num.min<u64>(at.end, d.rows.len()) {
+        let top = d.list.rows.top(r)
+        if at_y < top || at_y >= top + d.list.rows.height(r) { continue }
+        let row = d.rows[r].clone()
+        if row.note > 0 || d.lines[row.line].kind == '@' { return false }
+        let n = std.num.max<f32>((x - d.gutter(code_w)) / code_w, 0.0).to_u64()
+        let part = d.lines[row.line].text[row.from..row.to].clone()
+        let col = row.from + col_at(part, n)
+        if !drag { d.marked = false } else if !d.marked && (row.line != d.line || col != d.col) {
+            d.marked = true
+            d.whole_lines = false
+            d.mark_line = d.line
+            d.mark_col = d.col
+        }
+        d.put_cursor(row.line, col)
+        return true
+    }
+    false
+}
+
+fn Changes.here(d: Changes) -> Place {
+    // Still loading: where it is going.
+    if d.lines.is_empty() { if d.aim is .Some(p) { return p.clone() } }
+    let l = if d.line < d.lines.len() { d.lines[d.line].clone() } else { Code { kind: ' ', text: "" } }
+    Place { tree: d.tree, pick: d.pick, path: d.shown.path.clone(), line: if l.new > 0 { l.new } else { l.old }, left: l.new == 0, col: d.col }
+}
+
+/// Shows a place; what is not loaded yet comes later and then `aim` finds the line.
+fn Changes.go(mut d: Changes, p: Place) {
+    d.marked = false
+    d.hits_on = false
+    d.aim = .Some(p.clone())
+    if p.path == d.shown.path && p.tree == d.tree && p.pick == d.pick { d.take_aim(); return }
+    if p.pick != d.pick { d.choose(p.pick) }
+    d.tree = p.tree
+    d.last = p.path.clone()
+    if d.tree { d.link() } else { d.show_last() }
+}
+
+fn Changes.take_aim(mut d: Changes) {
+    let .Some(p) = d.aim.clone() else { return }
+    if d.lines.is_empty() || p.path != d.shown.path { return }
+    d.aim = .None
+    for i in 0..d.lines.len() {
+        let l = d.lines[i]
+        if l.kind != '@' && p.line > 0 && (if p.left { l.old } else { l.new }) == p.line { d.put_cursor(i, p.col); d.follow = 2; return }
+    }
+}
+
+/// Remembers this place, before a jump away from it.
+fn Changes.leave(mut d: Changes) {
+    if d.shown.path.is_empty() { return }
+    d.back.push(d.here())
+    if d.back.len() > 100 { d.back = d.back[1..d.back.len()].to_vec() }
+    d.ahead = []
+}
+
+/// `^o` and `^i`: through the places jumped from, in any file or commit.
+pub fn Changes.travel(mut d: Changes, back: bool) {
+    if !d.on { return }
+    if d.hits_on { d.hits_on = false; return }
+    let here = d.here()
+    loop {
+        let n = if back { d.back.len() } else { d.ahead.len() }
+        if n == 0 { return }
+        let p = if back { d.back[n - 1].clone() } else { d.ahead[n - 1].clone() }
+        if back { d.back.truncate(n - 1) } else { d.ahead.truncate(n - 1) }
+        // A jump that went nowhere is no step.
+        if same_place(p, here) { continue }
+        if !here.path.is_empty() { if back { d.ahead.push(here.clone()) } else { d.back.push(here.clone()) } }
+        d.go(p)
+        return
+    }
+}
+
+fn same_place(a: Place, b: Place) -> bool { a.path == b.path && a.line == b.line && a.left == b.left && a.tree == b.tree && a.pick == b.pick }
+
+pub fn Changes.pick_commit(mut d: Changes, at: u64) { d.leave(); d.choose(at) }
+
+fn State.look(mut s: State, uses: bool) {
+    let name = word_at(s.diff.text(), s.diff.col)
+    if name.is_empty() { s.note = "No name under the cursor"; return }
+    s.diff.uses = uses
+    s.diff.looking = move name
+    s.diff.want_look = true
+}
+
+/// The search is done: one place opens, more make a list.
+pub fn State.found(mut s: State, name: str, hits: Vec<Hit>) {
+    if name != s.diff.looking { return }
+    s.diff.looking = ""
+    let p = s.diff.here()
+    let (uses, list) = answers(hits, p.path, if p.left { 0 } else { p.line }, s.diff.uses)
+    if list.is_empty() {
+        s.note = if uses { "$name is not used anywhere else" } else { "No definition of $name in this project. gr lists its uses" }
+        return
+    }
+    if list.len() == 1 { let to = list[0].clone(); s.diff.jump(to, name); return }
+    s.diff.hits_title = "${list.len()}${if list.len() >= MAX_USES { "+" } else { "" }} ${if uses { "uses" } else { "definitions" }} of $name"
+    s.diff.hit_name = name.clone()
+    s.diff.hits = move list
+    s.diff.hit_at = 0
+    s.diff.hits_on = true
+    s.diff.found = list_of([HIT_H for _ in s.diff.hits], s.diff.height)
+}
+
+fn Changes.jump(mut d: Changes, h: Hit, name: str) {
+    d.leave()
+    // `Hit.text` is trimmed, so the column comes from the line itself once it shows.
+    d.goal_word = name.clone()
+    d.go(Place { tree: true, pick: d.pick, path: h.path.clone(), line: h.line })
+    d.to_word()
+}
+
+/// Puts the cursor on the name that was jumped to.
+fn Changes.to_word(mut d: Changes) {
+    if d.goal_word.is_empty() || d.aim is .Some(_) || d.lines.is_empty() { return }
+    let name = d.goal_word.clone()
+    d.goal_word = ""
+    let t = d.text()
+    let line = d.line
+    for (a, _) in matches(t, name) { if word_at(t, a) == name { d.put_cursor(line, a); d.follow = 2; return } }
+}
+
+pub fn Changes.open_hit(mut d: Changes, at: u64) {
+    if at >= d.hits.len() { return }
+    let (h, name) = (d.hits[at].clone(), d.hit_name.clone())
+    d.jump(h, name)
+}
+
+fn place_in(patch: Vec<Code>, l: Code) -> Option<u64> {
+    for k in 0..patch.len() { if patch[k].kind == l.kind && patch[k].old == l.old && patch[k].new == l.new { return .Some(k) } }
+    .None
+}
+
+fn side_of(l: Code) -> (str, str) { if l.kind == '-' { ("LEFT", "${l.old}") } else { ("RIGHT", "${l.new}") } }
+
+/// Where a comment on the cursor's line or the selection goes: side and line of its end, then of
+/// its start, which are empty for one line. GitHub only takes places that are in the changes.
+pub fn Changes.comment_place(d: Changes) -> Result<Vec<str>, str> {
+    if d.pick > 0 { return .Err("Comments go on All changes, not on a single commit") }
+    if d.line >= d.lines.len() || d.newest.is_empty() { return .Err("Nothing to comment on") }
+    let (a, b) = if d.selected() is .Some((a, b)) { (a.0, b.0) } else { (d.line, d.line) }
+    while a < b && d.lines[a].kind == '@' { a += 1 }
+    while b > a && d.lines[b].kind == '@' { b -= 1 }
+    let patch = parse_patch(d.shown.patch)
+    let from = place_in(patch, d.lines[a])
+    let to = place_in(patch, d.lines[b])
+    let outside = "GitHub only takes comments on changed lines and the few around them"
+    let .Some(x) = from else { return .Err(outside) }
+    let .Some(y) = to else { return .Err(outside) }
+    for k in x..y { if patch[k].kind == '@' { return .Err("A comment cannot span separate changes") } }
+    let (s1, l1) = side_of(patch[y])
+    if x == y { return .Ok([s1, l1, "", ""]) }
+    let (s0, l0) = side_of(patch[x])
+    .Ok([s1, l1, s0, l0])
+}
+
+/// Posts one comment. `a` is the job of `note_dialog` plus the text.
+priv fn post_note(gh: str, a: Vec<str>) -> Result<str, str> needs { std.sys.Process } {
+    if a.len() < 10 || a[9].trim().is_empty() { return .Err("nothing to post") }
+    let (host, owner, name) = parts(a[1])
+    let args: Vec<str> = ["api", "--hostname", host, "--method", "POST", "repos/$owner/$name/pulls/${a[2]}/comments", "-f", "commit_id=${a[3]}", "-f", "path=${a[4]}", "-f", "side=${a[5]}", "-F", "line=${a[6]}", "-f", "body=${a[9]}", "--jq", ".id"]
+    if !a[8].is_empty() { for x in ["-f", "start_side=${a[7]}", "-F", "start_line=${a[8]}"] { args.push(x.clone()) } }
+    run_gh(gh, args)
+}
+
+/// The keys while the list of places shows.
+fn State.press_hits(mut s: State, ch: u32, prefix: u32) -> Do {
+    let last = s.diff.hits.len() - 1
+    let at = s.diff.hit_at
+    if ch == 'j' && at < last { at += 1 }
+    if ch == 'k' && at > 0 { at -= 1 }
+    if ch == 'G' { at = last }
+    if ch == 'g' { if prefix == 'g' { at = 0 } else { s.prefix = ch } }
+    if ch == 'o' { s.diff.open_hit(at); return .Nothing }
+    if ch == 'q' { s.diff.hits_on = false }
+    s.diff.hit_at = at
+    reveal(mut s.diff.found, at)
+    .Nothing
+}
+
+fn State.press_diff(mut s: State, ch: u32, prefix: u32) -> Do {
+    if s.diff.hits_on && ch != 't' { return s.press_hits(ch, prefix) }
+    if (ch >= '1' && ch <= '9') || (ch == '0' && s.diff.count > 0) {
+        s.diff.count = std.num.min<u64>(s.diff.count * 10 + (ch - '0').to_u64(), 100000)
+        return .Nothing
+    }
+    let given = s.diff.count
+    let n = std.num.max<u64>(given, 1)
+    let line = s.diff.line
+    let first: Vec<u32> = ['g', 'z', '[', ']']
+    if prefix == 0 && (first.contains(ch) || (ch == 'y' && !s.diff.marked)) { s.prefix = ch; return .Nothing }
+    s.diff.count = 0
+    let far: Vec<u32> = ['G', '{', '}', 'n', 'N', '*', '/', 'J', 'K', 't']
+    if (prefix == 0 && far.contains(ch)) || (prefix == 'g' && ch == 'g') || prefix == '[' || prefix == ']' { s.diff.leave() }
+    if prefix == 'g' {
+        if ch == 'g' { if given > 0 { s.diff.go_line(given) } else if s.diff.beside(0, true) is .Some(i) { let top = if s.diff.lines[0].kind == '@' { i } else { 0 }; s.diff.put_cursor(top, 0); s.wheel_to_top() } }
+        if ch == 'd' || ch == 'r' { s.look(ch == 'r') }
+        if ch == 'x' { return .Browse(s.diff.page()) }
+        return .Nothing
+    }
+    if prefix == 'z' { if ch == 'z' { s.diff.center() }; return .Nothing }
+    if prefix == '[' || prefix == ']' {
+        if ch == 'c' { for _ in 0..n { s.diff.move_change(prefix == ']') } }
+        if ch == 'f' { for _ in 0..n { s.diff.next_file(prefix == ']') } }
+        return .Nothing
+    }
+    if prefix == 'y' {
+        if ch == 'y' && !s.diff.lines.is_empty() { s.note = "Copied line"; return .Copy(s.diff.text()) }
+        if ch == 'p' && !s.diff.shown.path.is_empty() { let path = s.diff.shown.path.clone(); s.note = "Copied $path"; return .Copy(move path) }
+        return .Nothing
+    }
+    if ch == 'J' || ch == 'K' { for _ in 0..n { s.diff.next_file(ch == 'J') }; return .Nothing }
+    if ch == 't' { s.diff.toggle_tree(); return .Nothing }
+    if ch == 'o' { let at = s.diff.at; if s.diff.tree && at < s.diff.entries.len() && s.diff.entries[at].dir { s.diff.open_at(at) }; return .Nothing }
+    if ch == 'q' { return .Hide }
+    if ch == 'Q' { return .Quit }
+    if ch == 'R' { s.diff.want = true; s.diff.failed = Set.new<str>(); return .Nothing }
+    if ch == 'c' || ch == 'r' { return s.press_issue(ch, 0) }
+    if s.diff.lines.is_empty() { return .Nothing }
+
+    let t = s.diff.text()
+    if ch == 'j' || ch == 'k' { s.diff.move_lines(n, ch == 'j') }
+    if ch == 'h' { let i = s.diff.col; for _ in 0..n { i = prev_char(t, i) }; s.diff.put_cursor(line, i) }
+    if ch == 'l' { let i = s.diff.col; for _ in 0..n { if next_char(t, i) < t.len() { i = next_char(t, i) } }; s.diff.put_cursor(line, i) }
+    if ch == 'w' || ch == 'b' || ch == 'e' { for _ in 0..n { s.diff.move_word(ch) } }
+    if ch == '0' { s.diff.put_cursor(line, 0) }
+    if ch == '^' { s.diff.put_cursor(line, t.len() - t.trim_start().len()) }
+    if ch == '$' { s.diff.put_cursor(line, t.len()); s.diff.goal = 1_000_000 }
+    if ch == '{' || ch == '}' { for _ in 0..n { s.diff.move_block(ch == '}') } }
+    if ch == 'G' { if given > 0 { s.diff.go_line(given) } else { let end = s.diff.lines.len() - 1; s.diff.put_cursor(end, 0) } }
+    if ch == 'v' || ch == 'V' {
+        let lines = ch == 'V'
+        if s.diff.marked && s.diff.whole_lines == lines { s.diff.marked = false } else {
+            if !s.diff.marked { s.diff.mark_line = line; s.diff.mark_col = s.diff.col }
+            s.diff.marked = true
+            s.diff.whole_lines = lines
+        }
+    }
+    if ch == 'y' && s.diff.marked { let text = s.diff.copied(); s.diff.marked = false; s.note = "Copied"; return .Copy(move text) }
+    if ch == 'a' { return s.ask_note() }
+    if ch == 'x' { s.ask_drop() }
+    if ch == '/' { s.diff.query = ""; s.diff.from_line = line; s.diff.from_col = s.diff.col; s.mode = .Search }
+    if ch == '*' { s.diff.query = word_at(t, s.diff.col) }
+    if (ch == 'n' || ch == 'N' || ch == '*') && !s.diff.query.is_empty() {
+        for _ in 0..n { if !s.diff.search(ch != 'N', false) { s.note = "Not found: ${s.diff.query}" } }
+    }
+    .Nothing
+}
+
+/// Typing after `/` goes to the first match from where it started.
+fn State.search_input(mut s: State, text: str) {
+    let (line, col) = (s.diff.from_line, s.diff.from_col)
+    s.diff.put_cursor(line, col)
+    s.diff.query = text.clone()
+    if !text.is_empty() { let _ = s.diff.search(true, true) }
+}
+
+/// Escape undoes one thing at a time and then closes.
+fn State.escape_diff(mut s: State) {
+    if s.mode is .Search {
+        let (line, col) = (s.diff.from_line, s.diff.from_col)
+        s.diff.query = ""
+        s.diff.put_cursor(line, col)
+        s.mode = .Normal
+    } else if s.diff.count > 0 { s.diff.count = 0
+    } else if s.diff.hits_on { s.diff.hits_on = false
+    } else if s.diff.marked { s.diff.marked = false
+    } else if !s.diff.query.is_empty() { s.diff.query = ""
+    } else { s.close_diff() }
+}
+
+fn Changes.go_line(mut d: Changes, n: u64) {
+    // A diff leaves lines out; the first one after does.
+    for i in 0..d.lines.len() { if d.lines[i].kind != '@' && d.lines[i].new >= n { d.put_cursor(i, 0); d.follow = 2; return } }
+    let end = d.lines.len() - 1
+    d.put_cursor(end, 0)
+}
+
+fn Changes.center(mut d: Changes) {
+    if d.cursor_row() is .Some(r) { let top = d.list.rows.top(r); let _ = d.list.scroll_to(std.num.max<i64>(top - d.list.view / 2, 0)) }
+}
+
+fn Changes.next_file(mut d: Changes, down: bool) {
+    let at = if d.tree { d.at } else { d.file }
+    if !down && at == 0 { return }
+    let to = if down { at + 1 } else { at - 1 }
+    if d.tree { d.go_to(to) } else if to < d.data.files.len() { d.show(to) }
+}
+
+/// Comments above the first line come in sight too.
+fn State.wheel_to_top(mut s: State) { let _ = s.diff.list.scroll_to(0) }
+
+pub fn State.point(mut s: State, x: f32, y: f32, go: bool, drag: bool) {
+    let w = s.code_w
+    let on = s.diff.point(x, y, w, drag)
+    if !drag { s.diff.drag = on && !go }
+    if on && go && !drag { s.look(false) }
+}
