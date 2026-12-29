@@ -1,6 +1,6 @@
 # Bunkai
 
-Bunkai is a macOS menu bar app that shows all your git worktrees in one place, together with the GitHub issues and pull requests of each project. Press `⌃⌥B` anywhere to open it, and again to hide it.
+Bunkai is a macOS menu bar app that shows all your git worktrees in one place, together with the GitHub issues and pull requests of each project. Press `⌃⌥B` (Control + Option + B) anywhere to open it, and again to hide it.
 
 ![The worktrees of all projects, with one selected that would conflict in a rebase](screenshots/worktrees.png)
 
@@ -43,6 +43,7 @@ Bunkai works with the mouse, but it is made for the keyboard. The bottom of the 
 
 | Key | What it does |
 | --- | --- |
+| `⌃⌥B` | Open or hide Bunkai, from any app (Control + Option + B) |
 | `j` / `k` | Move down / up |
 | `/` | Search |
 | `⏎` | Open the worktree, or read the issue or pull request |
