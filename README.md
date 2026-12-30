@@ -37,6 +37,12 @@ Then run this in a clone of this repository:
 
 This builds Bunkai, puts it in `/Applications` and starts it. The first time, it asks which terminal you use and where your projects are. It looks in `~/code` unless you choose other folders. You can change both later with `⌘,`.
 
+Bunkai builds with exactly Blood 0.0.25. If you have a newer version, it may refuse to build Bunkai. Tell it to use 0.0.25 instead:
+
+```sh
+BLOOD_TOOLCHAIN=0.0.25 ./make-app.sh install
+```
+
 ## Keys
 
 Bunkai works with the mouse, but it is made for the keyboard. The bottom of the window shows the keys for where you are. These are the ones to start with:
