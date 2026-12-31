@@ -141,6 +141,8 @@ pub struct State {
     pub busy: str = ""
     /// Whether `tray.m` shows its spinner.
     pub spinning: bool = false
+    /// The version of Bunkai that runs, or empty when `make-app.sh` did not build it.
+    pub version: str = ""
     /// Whether there is a new version of Bunkai.
     pub update: bool = false
     pub visible: bool = true
